@@ -1,7 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <iterator>
 #include <functional>
 #include <future>
 #include <memory>
@@ -68,8 +70,11 @@ public:
    * @param key   键
    * @param value 值
    * @param ttl_ms 过期时间（毫秒），0 表示永不过期
-   * @note 如果启用了持久化，写入返回前只保证 WAL entry 已进入异步提交队列，
-   *       不保证已经 fsync 到磁盘。如果 WAL 序列化或入队失败，不会写内存。
+   * @note 如果启用了持久化，成功返回**只表示 WAL 记录已进入异步提交队列**，
+   *       不表示已经落盘。默认批处理等待间隔为 1 秒（enable_persistence 的参数），
+   *       但实际持久化延迟还受 I/O、队列积压和调度影响，所以这里**不承诺**
+   *       "最多丢失 1 秒"：异常退出（掉电、进程被杀）可能丢失尚未完成同步的写入。
+   *       如果 WAL 序列化或入队失败，不会写内存（调用方可以重试）。
    *       如果 key 已存在，会覆盖旧值并刷新 TTL
    */
   void put(const K &key, const V &value, int64_t ttl_ms = 0);
@@ -78,8 +83,9 @@ public:
    * @brief 删除一个键值对
    * @param key 要删除的键
    * @return true 表示删除成功（key 存在），false 表示 key 不存在
-   * @note 如果启用了持久化，删除返回前只保证 DELETE entry 已进入异步提交队列，
-   *       不保证已经 fsync 到磁盘。如果 WAL 序列化或入队失败，不会删内存。
+   * @note 如果启用了持久化，成功返回**只表示 DELETE 记录已进入异步提交队列**，
+   *       不表示已经落盘；异常退出可能丢失尚未同步的删除，重启后该键可能复活。
+   *       如果 WAL 序列化或入队失败，不会删内存（调用方可以重试）。
    */
   bool remove(const K &key);
 
@@ -99,6 +105,9 @@ public:
   /**
    * @brief 清空所有分片的缓存数据
    * @note 会持有全局一致性写锁，期间所有 put/remove 会阻塞
+   * @note 开启持久化时，本方法在返回前会把一条 CLEAR 记录 fsync 到 WAL，
+   *       否则重启恢复会把清除前的数据重放回来。WAL 入队失败抛
+   *       std::runtime_error（与 put 的失败语义一致）。
    */
   void clear();
 
@@ -156,8 +165,15 @@ public:
    */
   std::map<K, V> export_all_data() const;
 
+  /// 一条快照记录：值 + 绝对过期时间（0 = 永不过期）。
+  struct SnapshotRecord {
+    V value;
+    int64_t expire_at_ms {0};
+  };
+
   struct CheckpointCut {
-    std::map<K, V> data;
+    /// 扁平记录数组：导出阶段只做搬移，不再构建 std::map。
+    std::vector<std::pair<K, SnapshotRecord>> records;
     uint64_t snapshot_lsn {0};
     std::string rotated_wal_path;
   };
@@ -267,6 +283,22 @@ public:
 
   bool ann_enabled() const { return ann_enabled_.load(std::memory_order_acquire); }
 
+  /**
+   * @brief 持久化是否已降级
+   *
+   * 目前只会由"容量淘汰的 DELETE 没能入队"触发：此时内存已经修改（条目已被
+   * 淘汰），无法回滚，缓存继续服务，但**不能再承诺重启后状态一致**——那个键
+   * 可能在恢复后复活。调用方可用它决定是否告警或触发一次 checkpoint。
+   */
+  bool persistence_degraded() const {
+    return persistence_degraded_.load(std::memory_order_acquire);
+  }
+
+  /// 触发降级的次数（便于告警/上报）。
+  uint64_t persistence_degraded_events() const {
+    return persistence_degraded_events_.load(std::memory_order_relaxed);
+  }
+
   /// Statistics of the L2 index and, when present, the cosine index.
   std::vector<vector::AnnStats> ann_stats() const;
 
@@ -276,6 +308,14 @@ public:
    * Uses the ANN path when enabled and the query dimension matches; the
    * candidates are then re-checked against the cache outside the index lock
    * so an evicted key is never returned.
+   *
+   * Guarantee, precisely: every returned key was present when the search
+   * returned, and `score` is the distance to the vector the index used. That
+   * vector can be one generation behind a concurrent rewrite (the index is
+   * updated after the KV write), and the entry can be evicted or replaced
+   * right after the re-check. Callers that need the score and the value to
+   * agree must re-read the value and recompute, or retry until stable -- do
+   * not use the returned score as a bound for a value read separately.
    *
    * @param ef search width, 0 means config.ef_search
    */
@@ -401,11 +441,33 @@ public:
    * @brief 恢复专用写入：直接写分片，不触发 WAL
    *
    * 仅供 recover_from_disk 调用，此时无并发写入。
+   *
+   * @param expire_at_ms 绝对过期时间（0 = 永不过期）。停机期间已经过期的条目
+   *                     直接丢弃，否则它们会以永久条目的身份复活。
    */
-  void put_for_recovery(const K &key, const V &value) {
+  void put_for_recovery(const K &key, const V &value, int64_t expire_at_ms = 0) {
     note_mutation();
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::high_resolution_clock::now()
+                                   .time_since_epoch())
+                               .count();
+    if (expire_at_ms != 0 && expire_at_ms <= now_ms) {
+      return; // 停机期间过期：恢复出来也不该存活
+    }
+    const int64_t ttl_ms = expire_at_ms == 0 ? 0 : (expire_at_ms - now_ms);
     size_t shard_idx = get_shard_index(key);
-    shards_[shard_idx]->put(key, value, 0);
+    shards_[shard_idx]->put(key, value, ttl_ms);
+  }
+
+  /**
+   * @brief 恢复专用清空：只清内存与索引，不产生任何 WAL 条目
+   *
+   * 由 recover_from_disk() 重放到 CLEAR 记录时调用。此时若走 clear()，
+   * 会再写一条 CLEAR，让重放变成自我追加。
+   */
+  void clear_for_recovery() {
+    note_mutation();
+    clear_memory_and_index_locked();
   }
 
   /**
@@ -439,7 +501,7 @@ private:
 
     /** @brief 返回该分片所有键值对的快照（加锁，用于导出/快照） */
     /// Register the removal callback (forwarded to LruCache).
-    void set_on_erase(std::function<void(const K &)> callback) {
+    void set_on_erase(std::function<void(const K &, EraseReason)> callback) {
       cache_->set_on_erase(std::move(callback));
     }
 
@@ -449,7 +511,54 @@ private:
       return cache_->contains(key);
     }
 
+    /**
+     * @brief Run `fn` while holding the shard lock.
+     *
+     * The write path uses this to keep "take the WAL sequence number + append
+     * the record + apply the mutation" in one critical section. That is what
+     * makes LSN order equal the order the cache was actually modified in, which
+     * recovery relies on (it replays by LSN).
+     */
+    template <typename F>
+    void with_lock(F &&fn) {
+      std::lock_guard<std::mutex> lock(mutex_wrapper_.mutex);
+      fn();
+    }
+
+    /// 调用方必须已持锁（通过 with_lock）。
+    void put_locked(const K &key, const V &value, int64_t ttl_ms) {
+      cache_->put(key, value, ttl_ms);
+    }
+
+    /// 调用方必须已持锁（通过 with_lock）。
+    bool remove_locked(const K &key) { return cache_->remove(key); }
+
+    /// Byte size of the cached value (no promotion, no copy).
+    std::optional<size_t> value_size(const K &key) const {
+      std::lock_guard<std::mutex> lock(mutex_wrapper_.mutex);
+      return cache_->value_size(key);
+    }
+
+    /**
+     * @brief Run `fn(bool still_mine)` under the shard lock, where `still_mine`
+     *        says the cached value is still exactly `expected`.
+     *
+     * Lets the caller keep "did a later write replace my value?" and "retire the
+     * index entry" in one critical section: a concurrent writer has to take this
+     * same shard lock before it can publish, so it cannot slip in between. The
+     * lock order is shard -> ann_mu_ -> index, the one ann_on_erase already uses,
+     * so the callback may take the index locks -- but it must stay short.
+     */
+    template <typename F>
+    void with_value_equality(const K &key, const V &expected, F &&fn) const {
+      std::lock_guard<std::mutex> lock(mutex_wrapper_.mutex);
+      fn(cache_->equals(key, expected));
+    }
+
     std::map<K, V> get_all() const;
+
+    /// 快照导出：扁平数组（值 + 绝对过期时间），持锁时间最短。
+    std::vector<std::pair<K, SnapshotRecord>> get_snapshot_records() const;
 
     // 定期删除接口
     /** @brief 非阻塞尝试加锁，成功返回 true（供 ExpirationManager 使用） */
@@ -532,12 +641,19 @@ private:
   /// rebuild: if it moved, writes landed in the window the build cannot see,
   /// and publishing would leave a silently incomplete index.
   std::atomic<uint64_t> write_epoch_ {0};
+  /// 淘汰记录写失败时置位；见 persistence_degraded()。
+  std::atomic<bool> persistence_degraded_ {false};
+  std::atomic<uint64_t> persistence_degraded_events_ {0};
 
   void note_mutation() { write_epoch_.fetch_add(1, std::memory_order_acq_rel); }
 
   void ann_on_put(const K &key, const V &value, bool typed);
   void ann_on_erase(const K &key);
+  /// 为容量淘汰补一条 DELETE，使重启不会复活它。调用时持有该分片的锁。
+  void log_eviction(const K &key);
   void ann_on_clear();
+  /// 清空全部分片与向量索引；调用方需持 global_consistency_lock_，或处于恢复期。
+  void clear_memory_and_index_locked();
   std::vector<std::pair<K, float>> vector_search_exact_scored(
       const std::vector<float> &query, size_t k);
 
@@ -581,7 +697,13 @@ ShardedCache<K, V, EnableCacheAlign>::ShardedCache(size_t capacity_per_shard,
     auto shard = std::make_unique<EnhancedLruShard>(capacity_per_shard);
     // remove, TTL expiry and capacity eviction all reach LruCache::erase_node,
     // so a single hook keeps the vector index free of ghost keys.
-    shard->set_on_erase([this](const K &key) { this->ann_on_erase(key); });
+    shard->set_on_erase([this](const K &key, EraseReason reason) {
+      this->ann_on_erase(key);
+      // 只有容量淘汰需要补一条 DELETE：显式删除自己会写，TTL 已随值持久化。
+      if (reason == EraseReason::kEvicted) {
+        this->log_eviction(key);
+      }
+    });
     shards_.push_back(std::move(shard));
   }
 }
@@ -612,7 +734,6 @@ template <typename K, typename V, bool EnableCacheAlign>
 void ShardedCache<K, V, EnableCacheAlign>::put(const K &key,
                                                const V &value,
                                                int64_t ttl_ms) {
-  note_mutation();
   const bool persistence_active = persistence_enabled_.load(std::memory_order_acquire);
 
   std::shared_lock<std::shared_mutex> consistency_lock(global_consistency_lock_,
@@ -625,43 +746,72 @@ void ShardedCache<K, V, EnableCacheAlign>::put(const K &key,
 
   const bool write_wal =
       persistence_active && persistence_enabled_.load(std::memory_order_acquire) && gcm_;
-  if (write_wal) [[unlikely]] {
-    std::string serialized;
-    try {
-      LogEntry entry;
-      entry.op = LogEntry::PUT;
-      entry.key = Serializer<K>::serialize(key);
-      entry.value = Serializer<V>::serialize(value);
-      entry.timestamp_ms =
-          std::chrono::duration_cast<std::chrono::milliseconds>(
-              std::chrono::high_resolution_clock::now().time_since_epoch())
-              .count();
-      entry.lsn = next_lsn();
-      serialized = WriteAheadLog::serialize_entry(entry);
-    } catch (const std::exception &e) {
-      throw std::runtime_error("[WAL] put serialization failed: " +
-                               std::string(e.what()));
-    }
 
-    if (!gcm_->commitAsync(std::move(serialized))) {
-      throw std::runtime_error("[WAL] put enqueue failed");
-    }
+  // 记录内容可以先准备好（这一步与顺序无关），但 **LSN 必须在分片临界区内
+  // 分配**，并且入队要发生在内存修改之前：
+  //
+  //  - LSN 顺序必须等于"实际修改顺序"。淘汰回调、put、remove 都在同一把分片锁
+  //    内取号，三者因此可比；否则会出现"PUT 先取号、remove 后取号"，恢复按 LSN
+  //    重放时把 DELETE 排在 PUT 之后，新值被抹掉。
+  //  - 入队失败时不修改内存，调用方可以安全重试（与既有契约一致）。
+  LogEntry entry;
+  if (write_wal) [[unlikely]] {
+    entry.op = LogEntry::PUT;
+    entry.key = Serializer<K>::serialize(key);
+    entry.value = Serializer<V>::serialize(value);
+    const int64_t now_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::high_resolution_clock::now().time_since_epoch())
+            .count();
+    entry.timestamp_ms = now_ms;
+    // TTL 必须随记录一起持久化：只写 PUT 不写过期时间，重启后这些键会变成
+    // 永久键，既复活了本该淘汰的数据，又让缓存只涨不落。
+    entry.expire_at_ms = ttl_ms > 0 ? now_ms + ttl_ms : 0;
   }
 
-  // 写内存
+  bool mutated = false;
+  bool wal_failed = false;
   try {
-    shards_[shard_idx]->put(key, value, ttl_ms);
-    ann_on_put(key, value, false); // shard lock already released
+    shards_[shard_idx]->with_lock([&]() {
+      if (write_wal) {
+        entry.lsn = next_lsn();
+        try {
+          if (!gcm_->commitAsync(WriteAheadLog::serialize_entry(entry))) {
+            wal_failed = true;
+            return;
+          }
+        } catch (...) {
+          wal_failed = true;
+          return;
+        }
+      }
+      shards_[shard_idx]->put_locked(key, value, ttl_ms);
+      mutated = true;
+    });
   } catch (const std::exception &e) {
     // Shard put 是 noexcept 操作，仅捕获极端异常
     recordShardError(shard_idx);
   }
+
+  if (wal_failed) {
+    // 内存没有被修改，调用方可以重试。
+    throw std::runtime_error("[WAL] put enqueue failed");
+  }
+  if (!mutated) {
+    return;
+  }
+
+  // Bumped *after* the memory write: enable_ann_index samples this counter
+  // around its snapshot, so it must only count mutations the snapshot can
+  // already see. A write still in flight keeps the counter still and aborts
+  // the publish instead of slipping in unindexed.
+  note_mutation();
+  ann_on_put(key, value, false); // shard lock already released
 }
 
 template <typename K, typename V, bool EnableCacheAlign>
 template <typename F>
 V ShardedCache<K, V, EnableCacheAlign>::update_in_place(const K &key, F &&updater) {
-  note_mutation();
   const bool persistence_active = persistence_enabled_.load(std::memory_order_acquire);
 
   std::shared_lock<std::shared_mutex> consistency_lock(global_consistency_lock_,
@@ -711,13 +861,13 @@ V ShardedCache<K, V, EnableCacheAlign>::update_in_place(const K &key, F &&update
     throw;
   }
 
+  note_mutation(); // after the mutation is visible, see put()
   ann_on_put(key, *updated_value, false);
   return *updated_value;
 }
 
 template <typename K, typename V, bool EnableCacheAlign>
 bool ShardedCache<K, V, EnableCacheAlign>::remove(const K &key) {
-  note_mutation();
   const bool persistence_active = persistence_enabled_.load(std::memory_order_acquire);
 
   std::shared_lock<std::shared_mutex> consistency_lock(global_consistency_lock_,
@@ -730,35 +880,45 @@ bool ShardedCache<K, V, EnableCacheAlign>::remove(const K &key) {
 
   const bool write_wal =
       persistence_active && persistence_enabled_.load(std::memory_order_acquire) && gcm_;
-  if (write_wal) [[unlikely]] {
-    std::string serialized;
-    try {
-      LogEntry entry;
-      entry.op = LogEntry::DELETE;
-      entry.key = Serializer<K>::serialize(key);
-      entry.timestamp_ms =
-          std::chrono::duration_cast<std::chrono::milliseconds>(
-              std::chrono::high_resolution_clock::now().time_since_epoch())
-              .count();
-      entry.lsn = next_lsn();
-      serialized = WriteAheadLog::serialize_entry(entry);
-    } catch (const std::exception &e) {
-      throw std::runtime_error("[WAL] remove serialization failed: " +
-                               std::string(e.what()));
-    }
 
-    if (!gcm_->commitAsync(std::move(serialized))) {
-      throw std::runtime_error("[WAL] remove enqueue failed");
-    }
+  LogEntry entry;
+  if (write_wal) [[unlikely]] {
+    entry.op = LogEntry::DELETE;
+    entry.key = Serializer<K>::serialize(key);
+    entry.timestamp_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::high_resolution_clock::now().time_since_epoch())
+            .count();
   }
 
-  // 删内存数据
+  bool removed = false;
+  bool wal_failed = false;
   try {
-    return shards_[shard_idx]->remove(key);
+    shards_[shard_idx]->with_lock([&]() {
+      if (write_wal) {
+        entry.lsn = next_lsn(); // 与内存删除同一临界区，见 put()
+        try {
+          if (!gcm_->commitAsync(WriteAheadLog::serialize_entry(entry))) {
+            wal_failed = true;
+            return;
+          }
+        } catch (...) {
+          wal_failed = true;
+          return;
+        }
+      }
+      removed = shards_[shard_idx]->remove_locked(key);
+    });
   } catch (const std::exception &e) {
     recordShardError(shard_idx);
     return false;
   }
+
+  if (wal_failed) {
+    throw std::runtime_error("[WAL] remove enqueue failed");
+  }
+  note_mutation(); // after the mutation is visible, see put()
+  return removed;
 }
 
 template <typename K, typename V, bool EnableCacheAlign>
@@ -787,6 +947,49 @@ void ShardedCache<K, V, EnableCacheAlign>::clear() {
   std::unique_lock<std::shared_mutex> consistency_lock(global_consistency_lock_);
 
   note_mutation();
+
+  // 先把「逻辑清空」写成一条 WAL 记录并落盘，再清内存。
+  //
+  // 只清内存是不够的：恢复 = 载入最新快照 + 重放 lsn 之后的 WAL。如果 clear()
+  // 不留痕迹，下一次启动会把清除前的 PUT 全部重放回来；若此前跑过
+  // checkpoint，快照里也仍然留着这批数据 —— 调用方看到的就是「删了又活了」。
+  //
+  // 为什么用一条 CLEAR 记录，而不是截断 WAL / 删快照：
+  //   - 破坏性的文件操作一旦中途失败，会留下「内存已清、盘上还有」的窗口；
+  //   - 一条 O(1) 记录没有这个窗口，重放时它会先丢弃旧快照的全部内容；
+  //   - 旧 WAL 文件由下一次 checkpoint 自然淘汰 —— 那次快照拍到的已经是空
+  //     状态，所以丢掉 CLEAR 之前的历史是安全的。
+  //
+  // 顺序保证：put/remove 在 global_consistency_lock_ 的 shared 段内就把 WAL
+  // 条目入队，clear() 持独占段，因此 CLEAR 的 lsn 一定大于所有逻辑上先于它
+  // 的写入，重放顺序与真实顺序一致。
+  if (persistence_enabled_.load(std::memory_order_acquire)) {
+    if (!gcm_) {
+      std::cerr << "[WAL] clear(): persistence is enabled but the group-commit "
+                   "manager is gone; the CLEAR record cannot be logged, so a "
+                   "restart may resurrect the cleared data."
+                << std::endl;
+    } else {
+      LogEntry entry;
+      entry.op = LogEntry::CLEAR;
+      entry.timestamp_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::high_resolution_clock::now().time_since_epoch())
+              .count();
+      entry.lsn = next_lsn();
+      if (!gcm_->commitAsync(WriteAheadLog::serialize_entry(entry))) {
+        throw std::runtime_error("[WAL] clear enqueue failed");
+      }
+      // clear 是破坏性操作，不等组提交的 1 秒窗口：返回前刷盘。
+      gcm_->flush();
+    }
+  }
+
+  clear_memory_and_index_locked();
+}
+
+template <typename K, typename V, bool EnableCacheAlign>
+void ShardedCache<K, V, EnableCacheAlign>::clear_memory_and_index_locked() {
   ann_on_clear();
 
   for (size_t i = 0; i < shards_.size(); ++i) {
@@ -947,39 +1150,70 @@ template <typename K, typename V, bool EnableCacheAlign>
 typename ShardedCache<K, V, EnableCacheAlign>::CheckpointCut
 ShardedCache<K, V, EnableCacheAlign>::capture_checkpoint_cut() {
   CheckpointCut cut;
-  std::lock_guard<std::mutex> lock(persistence_mutex_);
-  std::unique_lock<std::shared_mutex> consistency_lock(global_consistency_lock_);
 
-  if (gcm_) {
-    gcm_->flush();
-    gcm_->stop();
-    gcm_.reset();
-  }
-  if (wal_) {
-    wal_->flush();
-    cut.rotated_wal_path = wal_->rotate();
+  // ---- 阶段 A：只固定 LSN ---------------------------------------------------
+  // 屏障内只做一次锁获取 + 一次原子读，不附带任何 I/O。此刻没有在途写，所以
+  // lsn <= snapshot_lsn 的写都已经落到分片里。
+  {
+    std::unique_lock<std::shared_mutex> barrier(global_consistency_lock_);
+    cut.snapshot_lsn = current_lsn();
   }
 
-  cut.data.clear();
+  // ---- 阶段 B：锁外导出 -----------------------------------------------------
+  // 不持全局写锁，也不建 std::map：每个分片在自己的锁内一次读出扁平数组，
+  // 锁外只做搬移。
+  //
+  // 正确性：阶段 A 的屏障保证了所有 lsn <= snapshot_lsn 的写都已可见，所以导出
+  // 至少覆盖到该 LSN；导出期间发生的写 lsn > snapshot_lsn，一定在 WAL 里，恢复
+  // 时按 LSN 重放覆盖。快照因此可能包含"比 snapshot_lsn 更新"的状态，这对 PUT /
+  // DELETE 是可收敛的（后写覆盖先写）。
   for (size_t i = 0; i < shards_.size(); ++i) {
-    if (!isShardDisabled(i)) {
-      try {
-        auto shard_data = shards_[i]->get_all();
-        cut.data.insert(shard_data.begin(), shard_data.end());
-      } catch (const std::exception &e) {
-        std::cerr << "[Checkpoint] Shard " << i << " export error: " << e.what()
-                  << std::endl;
-      }
+    if (isShardDisabled(i)) {
+      continue;
+    }
+    try {
+      auto records = shards_[i]->get_snapshot_records();
+      cut.records.insert(cut.records.end(),
+                         std::make_move_iterator(records.begin()),
+                         std::make_move_iterator(records.end()));
+    } catch (const std::exception &e) {
+      std::cerr << "[Checkpoint] Shard " << i << " export error: " << e.what()
+                << std::endl;
     }
   }
-  cut.snapshot_lsn = current_lsn();
 
-  if (wal_ && !persistence_data_dir_.empty()) {
-    gcm_ = std::make_unique<base::GroupCommitManager>(
-        wal_->current_wal_path(),
-        4096,
-        std::chrono::milliseconds(persistence_fsync_interval_ms_));
-    gcm_->start();
+  // ---- 阶段 C：把 WAL 刷盘（不持屏障，写继续跑） -----------------------------
+  // fsync 是这条路径上最贵的一步，而它只是把队列写完，不需要与写互斥。
+  {
+    std::lock_guard<std::mutex> persistence_lock(persistence_mutex_);
+    if (gcm_) {
+      gcm_->flush();
+    }
+  }
+
+  // ---- 阶段 D：短屏障，停旧组提交 + 轮转 + 重建 -------------------------------
+  // 为什么还得有屏障：刚停掉的组提交会让并发 put 的 commitAsync 返回 false，
+  // 而 put 路径尚未处理"组提交突然消失"。这里只剩"导出期间新到的那点数据"要
+  // 刷，所以屏障是毫秒级而不是几十毫秒。
+  {
+    std::lock_guard<std::mutex> persistence_lock(persistence_mutex_);
+    std::unique_lock<std::shared_mutex> barrier(global_consistency_lock_);
+
+    if (gcm_) {
+      gcm_->stop();
+      gcm_.reset();
+    }
+    if (wal_) {
+      wal_->flush();
+      cut.rotated_wal_path = wal_->rotate();
+    }
+    if (wal_ && !persistence_data_dir_.empty()) {
+      gcm_ = std::make_unique<base::GroupCommitManager>(
+          wal_->current_wal_path(),
+          4096,
+          std::chrono::milliseconds(persistence_fsync_interval_ms_));
+      gcm_->start();
+    }
   }
 
   return cut;
@@ -1182,9 +1416,10 @@ bool ShardedCache<K, V, EnableCacheAlign>::enable_ann_index(const AnnConfig &con
     std::vector<std::string> graph_keys;
     std::vector<float> graph_vectors;
 
+    // Sampled *before* the snapshot: a write landing between the two would
+    // otherwise be counted as covered while its data is not in `all_data`.
+    const uint64_t epoch_before_snapshot = write_epoch_.load(std::memory_order_acquire);
     const auto all_data = export_all_data();
-    // Anything written from here on is invisible to the build below.
-    const uint64_t epoch_after_snapshot = write_epoch_.load(std::memory_order_acquire);
     const size_t expected_bytes = config.dim * sizeof(float);
     for (const auto &[key, value] : all_data) {
       if (value.size() != expected_bytes) {
@@ -1210,7 +1445,7 @@ bool ShardedCache<K, V, EnableCacheAlign>::enable_ann_index(const AnnConfig &con
       cosine_index->build(graph_keys, graph_vectors.data(), graph_keys.size(), threads);
     }
 
-    if (write_epoch_.load(std::memory_order_acquire) != epoch_after_snapshot) {
+    if (write_epoch_.load(std::memory_order_acquire) != epoch_before_snapshot) {
       std::fprintf(
           stderr,
           "[ANN] enable_ann_index aborted: the cache was mutated while the index "
@@ -1220,12 +1455,25 @@ bool ShardedCache<K, V, EnableCacheAlign>::enable_ann_index(const AnnConfig &con
     }
 
     {
+      // Publish and enable in one critical section. ann_mu_ exclusive also
+      // excludes ann_on_put, so every write that arrives after this block
+      // indexes itself; and a write that committed before we took the lock has
+      // already bumped the epoch, which the re-check turns into an abort.
+      // Checking outside the lock and then storing the flag separately left a
+      // window where a write landed in the cache but never in the index.
       std::unique_lock<std::shared_mutex> lock(ann_mu_);
+      if (write_epoch_.load(std::memory_order_acquire) != epoch_before_snapshot) {
+        std::fprintf(
+            stderr,
+            "[ANN] enable_ann_index aborted: a write landed between the build and "
+            "the publish; refusing to install an incomplete index.\n");
+        return false;
+      }
       ann_l2_ = std::move(l2_index);
       ann_cosine_ = std::move(cosine_index);
       ann_config_ = config;
+      ann_enabled_.store(true, std::memory_order_release);
     }
-    ann_enabled_.store(true, std::memory_order_release);
     return true;
   }
 }
@@ -1292,44 +1540,127 @@ void ShardedCache<K, V, EnableCacheAlign>::ann_on_put(const K &key,
     return;
   }
   if constexpr (std::is_same_v<K, std::string> && std::is_same_v<V, std::string>) {
+    // Read the configuration under the index lock once, then decide outside it:
+    // the retire path below takes the shard lock *before* ann_mu_ (the order
+    // ann_on_erase uses), so it cannot run while ann_mu_ is already held.
+    size_t dim_bytes = 0;
+    std::string prefix;
+    {
+      std::shared_lock<std::shared_mutex> lock(ann_mu_);
+      if (!ann_l2_) {
+        return;
+      }
+      dim_bytes = ann_config_.dim * sizeof(float);
+      prefix = ann_config_.key_prefix;
+    }
+
+    const bool is_graph_key = key.rfind("vec:", 0) == 0;
+    // A value enters the graph only when the caller declared it a vector
+    // (vectorPut) or it lives in the "vec:" namespace owned by the graph layer.
+    // Length alone is not evidence: a plain 512-byte blob used to be inserted as
+    // a 128d vector, which benchmark_kv_overhead measured at ~23000x the cost of
+    // a normal put. A configured prefix is an explicit ownership contract: keys
+    // under it may enter through a plain put as well, which is what makes a
+    // restart rebuild meaningful.
+    const bool matches_prefix = !prefix.empty() && key.rfind(prefix, 0) == 0;
+
+    if (value.size() != dim_bytes || (!typed && !is_graph_key && !matches_prefix)) {
+      // Retire an earlier version so a key that stopped being a vector stops
+      // being returned. The check and the erase are one step: the shard lock is
+      // held across both, and a concurrent vectorPut must write this shard
+      // before it can publish, so it cannot land a fresh vector between them
+      // (that used to erase the winner and leave the cache with a vector the
+      // index no longer had).
+      shards_[get_shard_index(key)]->with_value_equality(
+          key, value, [&](bool still_mine) {
+            if (!still_mine) {
+              // A later write replaced this value; it owns the entry now (and
+              // will retire or re-publish it itself).
+              return;
+            }
+            std::shared_lock<std::shared_mutex> lock(ann_mu_);
+            if (ann_l2_ && ann_l2_->contains(key)) {
+              ann_l2_->erase_without_compaction(key);
+            }
+            if (ann_cosine_ && ann_cosine_->contains(key)) {
+              ann_cosine_->erase_without_compaction(key);
+            }
+          });
+      return;
+    }
+
+    std::vector<float> published_vec;
+    bool published = false;
     try {
       std::shared_lock<std::shared_mutex> lock(ann_mu_);
       if (!ann_l2_) {
         return;
       }
-      const size_t expected_bytes = ann_config_.dim * sizeof(float);
-      // A value enters the graph only when the caller declared it a vector
-      // (vectorPut) or it lives in the "vec:" namespace owned by the graph
-      // layer. Length alone is not evidence: a plain 512-byte blob used to be
-      // inserted as a 128d vector, which benchmark_kv_overhead measured at
-      // ~23000x the cost of a normal put.
-      const bool is_graph_key = key.rfind("vec:", 0) == 0;
-      // A configured prefix is an explicit ownership contract: keys under it
-      // may enter through a plain put as well, which is what makes a restart
-      // rebuild meaningful.
-      const bool matches_prefix =
-          !ann_config_.key_prefix.empty() && key.rfind(ann_config_.key_prefix, 0) == 0;
-      if (value.size() != expected_bytes ||
-          (!typed && !is_graph_key && !matches_prefix)) {
-        // Retire an earlier version so a key that stopped being a vector
-        // stops being returned. Probe first: the exclusive lock is only worth
-        // taking when there is something to erase.
-        if (ann_l2_->contains(key)) {
-          ann_l2_->erase_without_compaction(key);
-        }
-        if (ann_cosine_ && ann_cosine_->contains(key)) {
-          ann_cosine_->erase_without_compaction(key);
-        }
-        return;
-      }
-      std::vector<float> vec(ann_config_.dim);
-      std::memcpy(vec.data(), value.data(), expected_bytes);
-      ann_l2_->upsert(key, vec);
+      published_vec.resize(ann_config_.dim);
+      std::memcpy(published_vec.data(), value.data(), dim_bytes);
+      ann_l2_->upsert(key, published_vec);
       if (ann_cosine_ && is_graph_key) {
-        ann_cosine_->upsert(key, vec);
+        ann_cosine_->upsert(key, published_vec);
       }
+      published = true;
     } catch (const std::exception &) {
       // An index failure must never fail the KV write itself.
+    }
+
+    // 发布之后回查：索引在分片锁之外维护，所以 put 与 remove 交错时，
+    // on_erase 回调可能在我们插入之前就跑完了 —— 这个条目不会再有任何删除
+    // 路径来撤它，会一直占着图节点和向量副本（压缩也清不掉，因为它没有墓碑）。
+    //
+    // 回查放在 ann_mu_ 之外：ann_on_erase 的锁序是「分片锁 -> ann_mu_」，
+    // 若持 ann_mu_ 再取分片锁就会形成 ABBA 死锁。
+    if (published) {
+      const auto current = shards_[get_shard_index(key)]->value_size(key);
+      if (!current.has_value() || *current != value.size()) {
+        // erase_if_value 按内容匹配：期间若有更新的写入换了向量，这里什么都不
+        // 做，不会误删新版本；compact 重新编号也不影响匹配。
+        std::shared_lock<std::shared_mutex> lock(ann_mu_);
+        if (ann_l2_) {
+          ann_l2_->erase_if_value(key, published_vec);
+        }
+        if (ann_cosine_ && is_graph_key) {
+          ann_cosine_->erase_if_value(key, published_vec);
+        }
+      }
+    }
+  }
+}
+
+template <typename K, typename V, bool EnableCacheAlign>
+void ShardedCache<K, V, EnableCacheAlign>::log_eviction(const K &key) {
+  if (!persistence_enabled_.load(std::memory_order_acquire) || !gcm_) {
+    return;
+  }
+  if constexpr (std::is_same_v<K, std::string> && std::is_same_v<V, std::string>) {
+    try {
+      LogEntry entry;
+      entry.op = LogEntry::DELETE;
+      entry.key = Serializer<K>::serialize(key);
+      entry.timestamp_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::high_resolution_clock::now().time_since_epoch())
+              .count();
+      // 取号发生在持有分片锁期间，与该 key 的其它写互斥：之后写同一 key 的
+      // PUT 一定拿到更大的 LSN，恢复按 LSN 排序即可保证顺序。
+      entry.lsn = next_lsn();
+      if (!gcm_->commitAsync(WriteAheadLog::serialize_entry(entry))) {
+        // 条目已经从内存里删掉了，回滚不了。明确降级：继续服务，但不再承诺
+        // "重启后状态一致"。
+        persistence_degraded_.store(true, std::memory_order_release);
+        persistence_degraded_events_.fetch_add(1, std::memory_order_relaxed);
+        std::cerr << "[WAL] eviction delete enqueue failed; persistence is now "
+                     "degraded (a restart may resurrect the evicted key)"
+                  << std::endl;
+      }
+    } catch (const std::exception &e) {
+      persistence_degraded_.store(true, std::memory_order_release);
+      persistence_degraded_events_.fetch_add(1, std::memory_order_relaxed);
+      std::cerr << "[WAL] eviction delete failed; persistence is now degraded: "
+                << e.what() << std::endl;
     }
   }
 }
@@ -1594,6 +1925,22 @@ template <typename K, typename V, bool EnableCacheAlign>
 std::map<K, V> ShardedCache<K, V, EnableCacheAlign>::EnhancedLruShard::get_all() const {
   std::lock_guard<std::mutex> lock(mutex_wrapper_.mutex);
   return cache_->get_all();
+}
+
+template <typename K, typename V, bool EnableCacheAlign>
+std::vector<std::pair<K, typename ShardedCache<K, V, EnableCacheAlign>::SnapshotRecord>>
+ShardedCache<K, V, EnableCacheAlign>::EnhancedLruShard::get_snapshot_records() const {
+  std::lock_guard<std::mutex> lock(mutex_wrapper_.mutex);
+  auto flat = cache_->snapshot_records();
+  std::vector<std::pair<K, SnapshotRecord>> records;
+  records.reserve(flat.size());
+  for (auto &entry : flat) {
+    // 搬移，不拷贝：key 可能是 std::string。
+    records.emplace_back(
+        std::move(entry.first),
+        SnapshotRecord {std::move(entry.second.first), entry.second.second});
+  }
+  return records;
 }
 
 template <typename K, typename V, bool EnableCacheAlign>

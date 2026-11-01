@@ -29,22 +29,38 @@ namespace db {
 /**
  * @brief WAL (Write-Ahead Log) 日志条目
  *
- * 每个日志条目记录一次数据库操作（PUT、DELETE、SNAPSHOT）。
+ * 每个日志条目记录一次数据库操作（PUT、DELETE、SNAPSHOT、CLEAR）。
  * 格式：[EntrySize(4B)][OpType(1B)][KeyLen(4B)][Key][ValueLen(4B)][Value][Timestamp(8B)][LSN(8B)][Checksum(4B)]
  * 其中 EntrySize 不包含自身的 4 字节，Checksum 覆盖 key+value（LSN
  * 不参与校验）。
  */
 struct LogEntry {
-  enum OpType : uint8_t { PUT = 1, DELETE = 2, SNAPSHOT = 3 };
+  // CLEAR: logical wipe. Replay drops everything accumulated so far (the
+  // snapshot plus every earlier entry) and continues with the entries that
+  // follow. clear() writes one CLEAR record instead of truncating files so a
+  // crash can never leave memory cleared while the disk still resurrects it.
+  enum OpType : uint8_t { PUT = 1, DELETE = 2, SNAPSHOT = 3, CLEAR = 4 };
 
   OpType op;            // 操作类型
   std::string key;      // 键
   std::string value;    // 值（DELETE 时为空）
   int64_t timestamp_ms; // 时间戳（毫秒，保留用于调试/审计）
   uint64_t lsn {0}; // Log Sequence Number，严格单调递增，由 ShardedCache::next_lsn() 分配
+  /**
+   * @brief 绝对过期时间（毫秒，0 表示永不过期）
+   *
+   * v2 记录才带这个字段。它必须持久化：只写 PUT 不写 TTL，重启后过期键会被
+   * 恢复成永久键 —— 既复活了本该消失的数据，又让缓存只涨不落。
+   *
+   * 兼容性：v1 记录的尾部是 [Timestamp(8)][LSN(8)][Checksum(4)]，v2 是
+   * [Timestamp(8)][LSN(8)][ExpireAt(8)][Checksum(4)]，解析时按剩余字节数区分。
+   */
+  int64_t expire_at_ms {0};
 
-  // 计算校验和（key + value，lsn 不参与）
+  // 计算校验和（key + value，lsn 不参与）—— v1 布局
   uint32_t compute_checksum() const;
+  // v2 布局：在上面的基础上把 expire_at_ms 也纳入校验
+  uint32_t compute_checksum_with_expiry() const;
 };
 
 /**
@@ -100,10 +116,22 @@ public:
    */
   std::vector<LogEntry> read_all();
 
+  /// @brief How parsing one WAL file ended.
+  enum class ParseStatus {
+    kOk,        ///< every byte parsed
+    kTruncated, ///< the tail holds an incomplete record (crash mid-write)
+    kCorrupt,   ///< a complete record failed framing/checksum; records may follow
+    kIoError    ///< open/read failed
+  };
+
   /**
    * @brief 读取指定 WAL 文件中的全部日志条目
+   *
+   * @param status 非空时写入解析结果。调用方**不能**把 kCorrupt / kIoError
+   *               当成"文件是空的"：损坏条目之后可能还有可用记录。
    */
-  std::vector<LogEntry> read_file(const std::string &filepath) const;
+  std::vector<LogEntry> read_file(const std::string &filepath,
+                                  ParseStatus *status = nullptr) const;
 
   /**
    * @brief 读取快照之后的日志（按 LSN 过滤）

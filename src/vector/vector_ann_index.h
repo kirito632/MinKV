@@ -84,6 +84,17 @@ public:
   bool upsert(const std::string &key, const std::vector<float> &vec);
 
   /**
+   * @brief 仅当 key 当前存的向量与 `vec` 相同时删除它
+   *
+   * 用于「发布后回查」的撤回。按内容而不是按 id 匹配：compact 会给存活 key
+   * 重新编号，按 id 撤回会在「压缩恰好插在发布与回查之间」时静默错过目标。
+   * 期间若有更新的写入换了向量，内容不同，这里什么都不做，不会误删新版本。
+   *
+   * @return 实际删除时返回 true
+   */
+  bool erase_if_value(const std::string &key, const std::vector<float> &vec);
+
+  /**
    * @brief 删除一个 key
    * @return key 不存在时返回 false
    */

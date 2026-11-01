@@ -99,6 +99,25 @@ bool VectorAnnIndex::erase_without_compaction(const std::string &key) {
   return true;
 }
 
+bool VectorAnnIndex::erase_if_value(const std::string &key,
+                                    const std::vector<float> &vec) {
+  std::unique_lock<std::shared_mutex> lock(mu_);
+  const auto it = ids_.find(key);
+  if (it == ids_.end()) {
+    return false;
+  }
+  const uint32_t id = it->second;
+  if (id >= index_->capacity() || vec.size() != config_.dim ||
+      !std::equal(vec.begin(), vec.end(), index_->vector_of(id))) {
+    return false;
+  }
+  ids_.erase(it);
+  // 与 erase_without_compaction 一致：keys_[id] 保留，节点已打墓碑，
+  // 搜索不会再返回它。
+  index_->erase(id);
+  return true;
+}
+
 bool VectorAnnIndex::erase(const std::string &key) {
   if (!erase_without_compaction(key)) {
     return false;
