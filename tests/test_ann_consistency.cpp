@@ -290,8 +290,10 @@ int main() {
   //
   // The index protects reads with a shared lock and writes with the instance
   // lock, and ShardedCache re-checks candidates against the cache after
-  // releasing it. Under concurrent mutation a reader must still never receive
-  // a key the cache no longer holds.
+  // releasing it. The contract is "the key was present when the search
+  // returned", not "it is still present when you look again": a remove can
+  // always land inside that window, so the ghost assertion below is a ratio,
+  // not an absolute.
   // ---------------------------------------------------------------
   {
     constexpr size_t kDim = 16;
@@ -325,14 +327,16 @@ int main() {
         while (!stop.load()) {
           const auto &query = seeds[pick(local_gen)];
           for (const auto &hit : cache.vectorSearchScored(query, 5, 64)) {
+            hits.fetch_add(1, std::memory_order_relaxed);
             const auto value = cache.vectorGet(hit.first);
-            hits.fetch_add(1);
+            // The re-check inside vectorSearchScored runs outside the shard
+            // lock, so a remove landing between it and this read makes the key
+            // legitimately absent here. Count the window instead of asserting
+            // on it; the ratio check below still catches a systematic ghost
+            // (a removal path the index does not follow), which shows up
+            // thousands of times per run rather than once.
             if (value.empty()) {
-              // The search re-checks existence at its own moment; a writer can
-              // still remove the key between that moment and this read. Counting
-              // the window is honest and the rate is bounded after the join: if
-              // filtering regressed, nearly every hit would vanish.
-              vanished.fetch_add(1);
+              vanished.fetch_add(1, std::memory_order_relaxed);
               continue;
             }
             CHECK(value.size() == kDim);
@@ -399,17 +403,16 @@ int main() {
       reader.join();
     }
 
-    std::printf("%-22s %zu reads / %zu writes interleaved, no ghost\n",
+    std::printf("%-22s %zu reads / %zu writes interleaved, %zu/%zu vanished "
+                "after the re-check\n",
                 "mixed-concurrency",
                 reads.load(),
-                writes.load());
-    std::printf("%-22s %zu/%zu hits vanished after the re-check\n",
-                "ghost-window",
+                writes.load(),
                 vanished.load(),
                 hits.load());
     CHECK(hits.load() > 0);
-    // The residual window is inherent to a lock-free re-check; a ghost storm is
-    // not. Three orders of magnitude below "filtering is broken".
+    // <= 0.1% of hits is the inherent window; a real ghost storm is orders of
+    // magnitude above it.
     CHECK(vanished.load() * 1000 <= hits.load());
     const auto stats = cache.ann_stats();
     CHECK(!stats.empty());

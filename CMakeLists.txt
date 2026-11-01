@@ -337,6 +337,105 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ann_consistency.cpp")
 endif()
 
 # ==========================================
+# clear() durability: WAL CLEAR record + replay
+# ==========================================
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_clear_durability.cpp")
+    add_executable(test_clear_durability
+        tests/test_clear_durability.cpp
+        ${SOURCES}
+    )
+    target_link_libraries(test_clear_durability pthread)
+endif()
+
+# ==========================================
+# ANN ghost nodes: put/remove interleaving must not leak a node
+# ==========================================
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ann_ghost.cpp")
+    add_executable(test_ann_ghost
+        tests/test_ann_ghost.cpp
+        ${SOURCES}
+    )
+    target_link_libraries(test_ann_ghost pthread)
+endif()
+
+# ==========================================
+# enable_ann_index: publish atomically with respect to writes
+# ==========================================
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ann_enable_window.cpp")
+    add_executable(test_ann_enable_window
+        tests/test_ann_enable_window.cpp
+        ${SOURCES}
+    )
+    target_link_libraries(test_ann_enable_window pthread)
+endif()
+
+# ==========================================
+# ANN retire path: a plain put racing a vectorPut keeps the index in sync
+# ==========================================
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ann_retire_window.cpp")
+    add_executable(test_ann_retire_window
+        tests/test_ann_retire_window.cpp
+        ${SOURCES}
+    )
+    target_link_libraries(test_ann_retire_window pthread)
+endif()
+
+# ==========================================
+# WAL cleanup: never delete a file that did not parse completely
+# ==========================================
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wal_cleanup.cpp")
+    add_executable(test_wal_cleanup
+        tests/test_wal_cleanup.cpp
+        ${SOURCES}
+    )
+    target_link_libraries(test_wal_cleanup pthread)
+endif()
+
+# ==========================================
+# WAL replay order: recovery applies entries by LSN, not by file order
+# ==========================================
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wal_replay_order.cpp")
+    add_executable(test_wal_replay_order
+        tests/test_wal_replay_order.cpp
+        ${SOURCES}
+    )
+    target_link_libraries(test_wal_replay_order pthread)
+endif()
+
+# ==========================================
+# TTL persistence: expiry survives restart, expired-while-down entries do not
+# ==========================================
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ttl_persistence.cpp")
+    add_executable(test_ttl_persistence
+        tests/test_ttl_persistence.cpp
+        ${SOURCES}
+    )
+    target_link_libraries(test_ttl_persistence pthread)
+endif()
+
+# ==========================================
+# Eviction durability: capacity eviction must not resurrect after restart
+# ==========================================
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_eviction_durability.cpp")
+    add_executable(test_eviction_durability
+        tests/test_eviction_durability.cpp
+        ${SOURCES}
+    )
+    target_link_libraries(test_eviction_durability pthread)
+endif()
+
+# ==========================================
+# Persistence order: memory state and recovered state must agree
+# ==========================================
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_persistence_order.cpp")
+    add_executable(test_persistence_order
+        tests/test_persistence_order.cpp
+        ${SOURCES}
+    )
+    target_link_libraries(test_persistence_order pthread)
+endif()
+
+# ==========================================
 # HNSW A/B ?? (exact vs approximate)
 # Release ???????Debug ???????? 7 ?
 # ==========================================
