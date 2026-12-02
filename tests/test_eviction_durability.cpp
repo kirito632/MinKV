@@ -136,8 +136,8 @@ void case_evict_then_reput_keeps_new_value() {
     for (int i = 0; i < 50; ++i) {
       cache.put("k" + std::to_string(i), "old");
     }
-    cache.put("n0", "value");            // evicts k0
-    cache.put("k0", "brand-new-value");  // k0 comes back; evicts k1
+    cache.put("n0", "value");           // evicts k0
+    cache.put("k0", "brand-new-value"); // k0 comes back; evicts k1
     CHECK(count_deletes(cache) == 2);
   }
   restart_roomy(dir, [](Cache &cache) {

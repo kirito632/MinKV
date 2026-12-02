@@ -216,10 +216,9 @@ private:
   /// 快照记录：值 + 绝对过期时间（0 = 永不过期）
   using SnapshotRecord = typename ShardedCache<K, V>::SnapshotRecord;
 
-  bool write_snapshot_file(
-      const std::string &filepath,
-      const std::vector<std::pair<K, SnapshotRecord>> &data,
-      uint64_t wal_lsn);
+  bool write_snapshot_file(const std::string &filepath,
+                           const std::vector<std::pair<K, SnapshotRecord>> &data,
+                           uint64_t wal_lsn);
   bool read_snapshot_file(const std::string &filepath,
                           std::map<K, SnapshotRecord> &data,
                           uint64_t &wal_lsn);
@@ -458,7 +457,8 @@ bool SimpleCheckpointManager<K, V>::recover_from_disk() {
     // 提交的锁，所以两个写线程可能拿到 5 和 6、却按 6,5 落盘。按文件顺序重放
     // 会让 DELETE 被它本该覆盖的 PUT 抢先，删掉的 key 又活过来。LSN 是提交顺序，
     // 重放必须按它排序。
-    std::stable_sort(entries.begin(), entries.end(),
+    std::stable_sort(entries.begin(),
+                     entries.end(),
                      [](const db::LogEntry &lhs, const db::LogEntry &rhs) {
                        return lhs.lsn < rhs.lsn;
                      });
@@ -670,8 +670,8 @@ bool SimpleCheckpointManager<K, V>::write_snapshot_file(
       iov[4].iov_len = sizeof(expire_at_ms);
 
       // 一次 writev 写入 5 个片段
-      ssize_t total =
-          key_len + value_len + sizeof(key_len) + sizeof(value_len) + sizeof(expire_at_ms);
+      ssize_t total = key_len + value_len + sizeof(key_len) + sizeof(value_len) +
+                      sizeof(expire_at_ms);
       if (::writev(fd, iov, 5) != total) {
         std::cerr << "[Snapshot] writev failed at record " << written_count << std::endl;
         close_fd();

@@ -165,7 +165,7 @@ bool WriteAheadLog::flush() {
 }
 
 std::vector<LogEntry> WriteAheadLog::read_file(const std::string &filepath,
-                                              ParseStatus *status) const {
+                                               ParseStatus *status) const {
   std::vector<LogEntry> entries;
   ParseStatus outcome = ParseStatus::kOk;
   auto finish = [&](ParseStatus value) {
@@ -202,8 +202,8 @@ std::vector<LogEntry> WriteAheadLog::read_file(const std::string &filepath,
   std::vector<uint8_t> data(static_cast<size_t>(file_size));
   size_t filled = 0;
   while (filled < data.size()) {
-    const ssize_t got =
-        ::pread(fd, data.data() + filled, data.size() - filled, static_cast<off_t>(filled));
+    const ssize_t got = ::pread(
+        fd, data.data() + filled, data.size() - filled, static_cast<off_t>(filled));
     if (got < 0) {
       if (errno == EINTR) {
         continue;
@@ -413,8 +413,7 @@ void WriteAheadLog::cleanup_logs_up_to(uint64_t snapshot_lsn) {
     // recoverable problem into data loss. A crash-truncated tail is fine:
     // nothing follows it.
     if (status != ParseStatus::kOk && status != ParseStatus::kTruncated) {
-      std::cerr << "[WAL] keeping " << files[i]
-                << ": it could not be parsed completely ("
+      std::cerr << "[WAL] keeping " << files[i] << ": it could not be parsed completely ("
                 << (status == ParseStatus::kCorrupt ? "corrupt record" : "io error")
                 << "), so its LSN range is unknown." << std::endl;
       continue;
@@ -581,8 +580,7 @@ std::optional<LogEntry> WriteAheadLog::deserialize_entry(const uint8_t *data,
   // v1 尾部只有校验和，v2 多一个绝对过期时间。
   const size_t remaining = size - offset;
   const bool has_expiry = remaining == kExpirySize + kChecksumSize;
-  if (has_expiry &&
-      !read_bytes(&entry.expire_at_ms, sizeof(entry.expire_at_ms))) {
+  if (has_expiry && !read_bytes(&entry.expire_at_ms, sizeof(entry.expire_at_ms))) {
     return std::nullopt;
   }
 

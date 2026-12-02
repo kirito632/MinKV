@@ -403,13 +403,14 @@ int main() {
       reader.join();
     }
 
-    std::printf("%-22s %zu reads / %zu writes interleaved, %zu/%zu vanished "
-                "after the re-check\n",
-                "mixed-concurrency",
-                reads.load(),
-                writes.load(),
-                vanished.load(),
-                hits.load());
+    std::printf(
+        "%-22s %zu reads / %zu writes interleaved, %zu/%zu vanished "
+        "after the re-check\n",
+        "mixed-concurrency",
+        reads.load(),
+        writes.load(),
+        vanished.load(),
+        hits.load());
     CHECK(hits.load() > 0);
     // <= 0.1% of hits is the inherent window; a real ghost storm is orders of
     // magnitude above it.

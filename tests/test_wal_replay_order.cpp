@@ -43,7 +43,9 @@ std::string fresh_dir(const char *name) {
   return dir;
 }
 
-LogEntry entry(LogEntry::OpType op, const std::string &key, const std::string &value,
+LogEntry entry(LogEntry::OpType op,
+               const std::string &key,
+               const std::string &value,
                uint64_t lsn) {
   LogEntry e;
   e.op = op;
@@ -56,7 +58,9 @@ LogEntry entry(LogEntry::OpType op, const std::string &key, const std::string &v
 
 std::string pending_bytes;
 
-void append_record(LogEntry::OpType op, const std::string &key, const std::string &value,
+void append_record(LogEntry::OpType op,
+                   const std::string &key,
+                   const std::string &value,
                    uint64_t lsn) {
   pending_bytes += minkv::db::WriteAheadLog::serialize_entry(entry(op, key, value, lsn));
 }

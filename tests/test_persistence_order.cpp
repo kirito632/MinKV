@@ -51,8 +51,10 @@ std::string fresh_dir(int id) {
 }
 
 /// Reopen `dir` into a large cache (no evictions) and compare with `memory_state`.
-void compare(const std::string &dir, const std::map<std::string, std::string> &memory_state,
-             const char *phase, int round) {
+void compare(const std::string &dir,
+             const std::map<std::string, std::string> &memory_state,
+             const char *phase,
+             int round) {
   Cache recovered(8192, 1);
   recovered.enable_persistence(dir, 1);
   Manager::CheckpointConfig config;
@@ -63,15 +65,19 @@ void compare(const std::string &dir, const std::map<std::string, std::string> &m
 
   const auto recovered_state = recovered.export_all_data();
   if (recovered_state.size() != memory_state.size()) {
-    std::fprintf(stderr, "[%s %d] size mismatch: memory=%zu recovered=%zu\n", phase, round,
-                 memory_state.size(), recovered_state.size());
+    std::fprintf(stderr,
+                 "[%s %d] size mismatch: memory=%zu recovered=%zu\n",
+                 phase,
+                 round,
+                 memory_state.size(),
+                 recovered_state.size());
     std::abort();
   }
   for (const auto &[key, value] : memory_state) {
     const auto it = recovered_state.find(key);
     if (it == recovered_state.end() || it->second != value) {
-      std::fprintf(stderr, "[%s %d] key %s differs after recovery\n", phase, round,
-                   key.c_str());
+      std::fprintf(
+          stderr, "[%s %d] key %s differs after recovery\n", phase, round, key.c_str());
       std::abort();
     }
   }
@@ -163,7 +169,9 @@ int main() {
         memory_state = cache.export_all_data();
       }
       compare(dir, memory_state, phase.name, round);
-      std::printf("phase %-9s round %d: %zu live keys agree\n", phase.name, round,
+      std::printf("phase %-9s round %d: %zu live keys agree\n",
+                  phase.name,
+                  round,
                   memory_state.size());
     }
   }

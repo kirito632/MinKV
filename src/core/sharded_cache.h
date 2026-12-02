@@ -3,9 +3,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
-#include <iterator>
 #include <functional>
 #include <future>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -447,10 +447,10 @@ public:
    */
   void put_for_recovery(const K &key, const V &value, int64_t expire_at_ms = 0) {
     note_mutation();
-    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                               std::chrono::high_resolution_clock::now()
-                                   .time_since_epoch())
-                               .count();
+    const int64_t now_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::high_resolution_clock::now().time_since_epoch())
+            .count();
     if (expire_at_ms != 0 && expire_at_ms <= now_ms) {
       return; // 停机期间过期：恢复出来也不该存活
     }
@@ -885,10 +885,9 @@ bool ShardedCache<K, V, EnableCacheAlign>::remove(const K &key) {
   if (write_wal) [[unlikely]] {
     entry.op = LogEntry::DELETE;
     entry.key = Serializer<K>::serialize(key);
-    entry.timestamp_ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::high_resolution_clock::now().time_since_epoch())
-            .count();
+    entry.timestamp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::high_resolution_clock::now().time_since_epoch())
+                             .count();
   }
 
   bool removed = false;

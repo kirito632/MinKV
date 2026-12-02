@@ -95,8 +95,8 @@ int main() {
     }
     const auto stats = cache.ann_stats();
     CHECK(!stats.empty());
-    std::printf("round %d: cache_vector_keys=%zu ann.live=%zu\n", round, present,
-                stats[0].live);
+    std::printf(
+        "round %d: cache_vector_keys=%zu ann.live=%zu\n", round, present, stats[0].live);
     // The invariant under test: nothing in the cache is missing from the index.
     CHECK(stats[0].live == present);
   }
