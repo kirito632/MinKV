@@ -290,8 +290,10 @@ int main() {
   //
   // The index protects reads with a shared lock and writes with the instance
   // lock, and ShardedCache re-checks candidates against the cache after
-  // releasing it. Under concurrent mutation a reader must still never receive
-  // a key the cache no longer holds.
+  // releasing it. The contract is "the key was present when the search
+  // returned", not "it is still present when you look again": a remove can
+  // always land inside that window, so the ghost assertion below is a ratio,
+  // not an absolute.
   // ---------------------------------------------------------------
   {
     constexpr size_t kDim = 16;
@@ -313,6 +315,8 @@ int main() {
     std::atomic<bool> stop {false};
     std::atomic<size_t> reads {0};
     std::atomic<size_t> writes {0};
+    std::atomic<size_t> hits {0};
+    std::atomic<size_t> vanished {0};
     std::vector<std::thread> readers;
     std::vector<std::thread> writers;
 
@@ -323,7 +327,37 @@ int main() {
         while (!stop.load()) {
           const auto &query = seeds[pick(local_gen)];
           for (const auto &hit : cache.vectorSearchScored(query, 5, 64)) {
-            CHECK(!cache.vectorGet(hit.first).empty()); // never a ghost
+            hits.fetch_add(1, std::memory_order_relaxed);
+            const auto value = cache.vectorGet(hit.first);
+            // The re-check inside vectorSearchScored runs outside the shard
+            // lock, so a remove landing between it and this read makes the key
+            // legitimately absent here. Count the window instead of asserting
+            // on it; the ratio check below still catches a systematic ghost
+            // (a removal path the index does not follow), which shows up
+            // thousands of times per run rather than once.
+            if (value.empty()) {
+              vanished.fetch_add(1, std::memory_order_relaxed);
+              continue;
+            }
+            CHECK(value.size() == kDim);
+
+            // Only the immutable half admits an exact check. For a rewritten
+            // key, the value read here may legitimately differ from the one
+            // the search scored, so asserting equality would test the test.
+            const size_t seed_index =
+                hit.first.rfind("seed", 0) == 0
+                    ? static_cast<size_t>(std::stoul(hit.first.substr(4)))
+                    : 200; // non-seed keys: no assertion either way
+            if (seed_index >= 100) {
+              const float *current = value.data();
+              double expected = 0.0;
+              for (size_t d = 0; d < kDim; ++d) {
+                const double delta = static_cast<double>(query[d]) - current[d];
+                expected += delta * delta;
+              }
+              const double tolerance = 1e-3 * std::max(1.0, expected);
+              CHECK(std::fabs(static_cast<double>(hit.second) - expected) <= tolerance);
+            }
           }
           reads.fetch_add(1);
         }
@@ -341,7 +375,13 @@ int main() {
           }
           // Half vector writes, half plain values (which must not be indexed
           // but must not break anything either).
-          if (i % 2 == 0) {
+          if (i % 3 == 0) {
+            // Rewrite only the lower half of the seeds. The upper half stays
+            // immutable, which is what lets the readers assert an exact score
+            // for it: comparing against a value that another thread is allowed
+            // to replace cannot be sound.
+            cache.vectorPut("seed" + std::to_string(local_gen() % 100), vec);
+          } else if (i % 2 == 0) {
             cache.vectorPut("w" + std::to_string(t) + "-" + std::to_string(i), vec);
           } else {
             cache.put("p" + std::to_string(t) + "-" + std::to_string(i), "plain-value");
@@ -363,10 +403,18 @@ int main() {
       reader.join();
     }
 
-    std::printf("%-22s %zu reads / %zu writes interleaved, no ghost\n",
-                "mixed-concurrency",
-                reads.load(),
-                writes.load());
+    std::printf(
+        "%-22s %zu reads / %zu writes interleaved, %zu/%zu vanished "
+        "after the re-check\n",
+        "mixed-concurrency",
+        reads.load(),
+        writes.load(),
+        vanished.load(),
+        hits.load());
+    CHECK(hits.load() > 0);
+    // <= 0.1% of hits is the inherent window; a real ghost storm is orders of
+    // magnitude above it.
+    CHECK(vanished.load() * 1000 <= hits.load());
     const auto stats = cache.ann_stats();
     CHECK(!stats.empty());
     // Every indexed key must still be resident: the removal paths keep up.

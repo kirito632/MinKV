@@ -2,4 +2,7 @@ accessMoved:src/base/async_logger.cpp
 uninitMemberVar:src/base/async_logger.h:46
 useInitializationList:src/server/http_server.cpp:13
 uninitMemberVar:src/server/httplib.h
+ignoredReturnValue:src/server/httplib.h
+returnByReference:src/server/httplib.h
+constStatement:src/server/httplib.h
 toomanyconfigs

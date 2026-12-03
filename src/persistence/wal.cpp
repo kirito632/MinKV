@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <iostream>
 
 namespace minkv {
 namespace db {
@@ -44,6 +45,15 @@ uint32_t LogEntry::compute_checksum() const {
   }
   for (char c : value) {
     checksum = checksum * 31 + static_cast<uint8_t>(c);
+  }
+  return checksum;
+}
+
+uint32_t LogEntry::compute_checksum_with_expiry() const {
+  uint32_t checksum = compute_checksum();
+  const uint64_t raw = static_cast<uint64_t>(expire_at_ms);
+  for (int i = 0; i < 8; ++i) {
+    checksum = checksum * 31 + static_cast<uint8_t>((raw >> (i * 8)) & 0xFFu);
   }
   return checksum;
 }
@@ -154,12 +164,22 @@ bool WriteAheadLog::flush() {
   return flush_buffer_to_disk();
 }
 
-std::vector<LogEntry> WriteAheadLog::read_file(const std::string &filepath) const {
+std::vector<LogEntry> WriteAheadLog::read_file(const std::string &filepath,
+                                               ParseStatus *status) const {
   std::vector<LogEntry> entries;
+  ParseStatus outcome = ParseStatus::kOk;
+  auto finish = [&](ParseStatus value) {
+    if (status != nullptr) {
+      *status = value;
+    }
+    return entries;
+  };
 
   int fd = ::open(filepath.c_str(), O_RDONLY);
   if (fd == -1) {
-    return entries;
+    std::cerr << "[WAL] cannot open " << filepath << ": " << std::strerror(errno)
+              << std::endl;
+    return finish(ParseStatus::kIoError);
   }
 
   ::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
@@ -167,46 +187,83 @@ std::vector<LogEntry> WriteAheadLog::read_file(const std::string &filepath) cons
 
   off_t file_size = ::lseek(fd, 0, SEEK_END);
   ::lseek(fd, 0, SEEK_SET);
-  if (file_size <= 0) {
+  if (file_size < 0) {
     ::close(fd);
-    return entries;
+    return finish(ParseStatus::kIoError);
+  }
+  if (file_size == 0) {
+    ::close(fd);
+    return finish(ParseStatus::kOk);
   }
 
+  // Read the whole file, tolerating short reads. The old code did a single
+  // ::read() and treated anything less than file_size as "no entries", which
+  // made a live WAL look empty and let cleanup_logs_up_to() delete it.
   std::vector<uint8_t> data(static_cast<size_t>(file_size));
-  ssize_t bytes_read = ::read(fd, data.data(), data.size());
-  ::close(fd);
-
-  if (bytes_read != file_size) {
-    return entries;
+  size_t filled = 0;
+  while (filled < data.size()) {
+    const ssize_t got = ::pread(
+        fd, data.data() + filled, data.size() - filled, static_cast<off_t>(filled));
+    if (got < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      std::cerr << "[WAL] read failed on " << filepath << ": " << std::strerror(errno)
+                << std::endl;
+      ::close(fd);
+      return finish(ParseStatus::kIoError);
+    }
+    if (got == 0) {
+      break; // the file shrank underneath us
+    }
+    filled += static_cast<size_t>(got);
   }
+  ::close(fd);
+  data.resize(filled);
 
   size_t offset = 0;
   while (offset < data.size()) {
-    if (offset + 4 > data.size())
+    if (offset + sizeof(uint32_t) > data.size()) {
+      outcome = ParseStatus::kTruncated; // the last record's size prefix
       break;
+    }
 
     uint32_t entry_size = 0;
     std::memcpy(&entry_size, data.data() + offset, sizeof(entry_size));
     offset += sizeof(entry_size);
 
-    if (entry_size == 0 || entry_size > data.size() - offset)
+    if (entry_size == 0 || entry_size > data.size() - offset) {
+      outcome = ParseStatus::kTruncated; // the last record's payload
       break;
+    }
 
     auto entry = deserialize_entry(data.data() + offset, entry_size);
     if (!entry) {
+      // Complete bytes but a bad checksum: this is damage, not a crash tail.
+      // Stop here and say so -- there may be usable records after it.
+      outcome = ParseStatus::kCorrupt;
       break;
     }
     entries.push_back(std::move(*entry));
     offset += entry_size;
   }
 
-  return entries;
+  if (outcome == ParseStatus::kOk && filled < static_cast<size_t>(file_size)) {
+    outcome = ParseStatus::kTruncated;
+  }
+  return finish(outcome);
 }
 
 std::vector<LogEntry> WriteAheadLog::read_all() {
   std::vector<LogEntry> entries;
   for (const auto &path : list_wal_files()) {
-    auto file_entries = read_file(path);
+    ParseStatus status = ParseStatus::kOk;
+    auto file_entries = read_file(path, &status);
+    if (status == ParseStatus::kCorrupt || status == ParseStatus::kIoError) {
+      std::cerr << "[WAL] " << path << " could not be parsed completely ("
+                << (status == ParseStatus::kCorrupt ? "corrupt record" : "io error")
+                << "); recovery may be missing the entries that follow." << std::endl;
+    }
     entries.insert(entries.end(), file_entries.begin(), file_entries.end());
   }
   return entries;
@@ -309,7 +366,8 @@ size_t WriteAheadLog::get_log_size() const {
 }
 
 std::string WriteAheadLog::current_wal_path() const {
-  return wal_file_;
+  std::lock_guard<std::mutex> lock(buffer_mutex_);
+  return std::string(wal_file_);
 }
 
 std::vector<std::string> WriteAheadLog::list_wal_files() const {
@@ -348,7 +406,20 @@ void WriteAheadLog::cleanup_logs_up_to(uint64_t snapshot_lsn) {
   }
 
   for (size_t i = 0; i + 1 < files.size(); ++i) {
-    auto entries = read_file(files[i]);
+    ParseStatus status = ParseStatus::kOk;
+    auto entries = read_file(files[i], &status);
+
+    // A file we could not parse completely may still hold records after the
+    // damage, so its LSN range is unknown -- deleting it would turn a
+    // recoverable problem into data loss. A crash-truncated tail is fine:
+    // nothing follows it.
+    if (status != ParseStatus::kOk && status != ParseStatus::kTruncated) {
+      std::cerr << "[WAL] keeping " << files[i] << ": it could not be parsed completely ("
+                << (status == ParseStatus::kCorrupt ? "corrupt record" : "io error")
+                << "), so its LSN range is unknown." << std::endl;
+      continue;
+    }
+
     uint64_t max_lsn = 0;
     for (const auto &entry : entries) {
       max_lsn = std::max(max_lsn, entry.lsn);
@@ -380,28 +451,23 @@ void WriteAheadLog::clear_all() {
 }
 
 std::string WriteAheadLog::serialize_entry(const LogEntry &entry) {
-  // 检查长度限制，防止整型溢出
-  constexpr size_t MAX_STRING_SIZE = std::numeric_limits<uint32_t>::max();
-
-  if (entry.key.size() > MAX_STRING_SIZE) {
-    throw std::invalid_argument("Key too large: " + std::to_string(entry.key.size()) +
-                                " bytes (max: " + std::to_string(MAX_STRING_SIZE) + ")");
+  // The size prefix covers the entire record body, including its fixed fields.
+  constexpr size_t kFixedBodySize = 1 + 4 + 4 + 8 + 8 + 8 + 4;
+  constexpr size_t kMaxPayloadSize =
+      std::numeric_limits<uint32_t>::max() - kFixedBodySize;
+  if (entry.key.size() > kMaxPayloadSize ||
+      entry.value.size() > kMaxPayloadSize - entry.key.size()) {
+    throw std::invalid_argument("WAL entry exceeds the record size limit");
   }
-
-  if (entry.value.size() > MAX_STRING_SIZE) {
-    throw std::invalid_argument("Value too large: " + std::to_string(entry.value.size()) +
-                                " bytes (max: " + std::to_string(MAX_STRING_SIZE) + ")");
-  }
+  const auto entry_size =
+      static_cast<uint32_t>(kFixedBodySize + entry.key.size() + entry.value.size());
 
   std::string data;
   // 预留空间减少 reallocation
   // 格式: entry_size(4B) + op(1B) + key_len(4B) + key + value_len(4B) + value +
-  // timestamp(8B) + lsn(8B) + checksum(4B)
-  data.reserve(4 + 1 + 4 + entry.key.size() + 4 + entry.value.size() + 8 + 8 + 4);
-
-  // 预留空间用于条目大小（稍后回填）
-  size_t size_offset = data.size();
-  data.append(4, '\0');
+  // timestamp(8B) + lsn(8B) + expire_at(8B) + checksum(4B)
+  data.reserve(sizeof(entry_size) + entry_size);
+  data.append(reinterpret_cast<const char *>(&entry_size), sizeof(entry_size));
 
   // 写入操作类型
   data.push_back(static_cast<char>(static_cast<uint8_t>(entry.op)));
@@ -425,13 +491,13 @@ std::string WriteAheadLog::serialize_entry(const LogEntry &entry) {
   // 写入 LSN
   data.append(reinterpret_cast<const char *>(&entry.lsn), sizeof(entry.lsn));
 
-  // 写入校验和
-  uint32_t checksum = entry.compute_checksum();
-  data.append(reinterpret_cast<const char *>(&checksum), sizeof(checksum));
+  // 写入绝对过期时间（v2）
+  data.append(reinterpret_cast<const char *>(&entry.expire_at_ms),
+              sizeof(entry.expire_at_ms));
 
-  // 回填条目大小（不包括大小字段本身）
-  uint32_t entry_size = static_cast<uint32_t>(data.size() - 4);
-  std::memcpy(&data[size_offset], &entry_size, 4);
+  // 写入校验和（覆盖 key/value/expire）
+  uint32_t checksum = entry.compute_checksum_with_expiry();
+  data.append(reinterpret_cast<const char *>(&checksum), sizeof(checksum));
 
   return data;
 }
@@ -483,13 +549,15 @@ std::optional<LogEntry> WriteAheadLog::deserialize_entry(const uint8_t *data,
   if (!read_bytes(&op, sizeof(op))) {
     return std::nullopt;
   }
-  if (op != LogEntry::PUT && op != LogEntry::DELETE && op != LogEntry::SNAPSHOT) {
+  if (op != LogEntry::PUT && op != LogEntry::DELETE && op != LogEntry::SNAPSHOT &&
+      op != LogEntry::CLEAR) {
     return std::nullopt;
   }
   entry.op = static_cast<LogEntry::OpType>(op);
 
   constexpr size_t kTimestampSize = sizeof(entry.timestamp_ms);
   constexpr size_t kLsnSize = sizeof(entry.lsn);
+  constexpr size_t kExpirySize = sizeof(entry.expire_at_ms);
   constexpr size_t kChecksumSize = sizeof(uint32_t);
   constexpr size_t kValueLenSize = sizeof(uint32_t);
 
@@ -501,12 +569,20 @@ std::optional<LogEntry> WriteAheadLog::deserialize_entry(const uint8_t *data,
     return std::nullopt;
   }
 
+  // v1 尾部只有校验和，v2 多一个绝对过期时间。
+  const size_t remaining = size - offset;
+  const bool has_expiry = remaining == kExpirySize + kChecksumSize;
+  if (has_expiry && !read_bytes(&entry.expire_at_ms, sizeof(entry.expire_at_ms))) {
+    return std::nullopt;
+  }
+
   uint32_t stored_checksum = 0;
   if (!read_bytes(&stored_checksum, sizeof(stored_checksum)) || offset != size) {
     return std::nullopt;
   }
 
-  uint32_t computed_checksum = entry.compute_checksum();
+  const uint32_t computed_checksum =
+      has_expiry ? entry.compute_checksum_with_expiry() : entry.compute_checksum();
   if (stored_checksum != computed_checksum) {
     return std::nullopt; // 条目损坏，通知调用方截断
   }

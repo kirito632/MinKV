@@ -20,6 +20,16 @@ namespace minkv {
 namespace db {
 
 /**
+ * @brief 为什么移除一个条目
+ *
+ * 三条删除路径在持久化层语义不同，回调必须能区分：
+ *  - kExplicit：调用方显式 remove()，WAL 里已经有一条 DELETE；
+ *  - kExpired：TTL 到期，PUT 记录里已带绝对过期时间，恢复时会被丢弃；
+ *  - kEvicted：容量淘汰，除此之外没有任何持久化痕迹 —— 只有它需要补 DELETE。
+ */
+enum class EraseReason : uint8_t { kExplicit, kExpired, kEvicted };
+
+/**
  * @brief 缓存统计信息结构体
  *
  * 记录缓存的命中、未命中、过期、淘汰等统计数据。
@@ -144,7 +154,7 @@ public:
    * it to avoid returning keys that are no longer cached. The callback runs
    * under the shard lock, so it must stay cheap.
    */
-  void set_on_erase(std::function<void(const K &)> callback) {
+  void set_on_erase(std::function<void(const K &, EraseReason)> callback) {
     on_erase_ = std::move(callback);
   }
 
@@ -152,6 +162,31 @@ public:
    * @brief Whether the key exists and has not expired (does not promote it).
    */
   bool contains(const K &key) const;
+
+  /**
+   * @brief Byte size of the cached value, without promoting it or copying it.
+   *
+   * Index maintenance uses it to notice that the key was removed or overwritten
+   * with something that is not a vector. Expired entries count as absent.
+   */
+  std::optional<size_t> value_size(const K &key) const;
+
+  /**
+   * @brief Whether the cached value is still exactly `expected`.
+   *
+   * Lets a writer tell "nobody has overwritten my value yet" from "a later
+   * write won", which decides whether it still owns the index entry.
+   */
+  bool equals(const K &key, const V &expected) const;
+
+  /**
+   * @brief 快照导出：扁平数组（值 + 绝对过期时间，0 = 永不过期）
+   *
+   * 与 get_all_with_expiry 的区别：不建 std::map（每条一个节点分配），并且
+   * 对整个分片只读一次时钟 —— 旧的 is_expired() 是逐条 clock_gettime，全部
+   * 发生在分片锁内。快照导出是持锁路径，这两个开销直接决定读停顿。
+   */
+  std::vector<std::pair<K, std::pair<V, int64_t>>> snapshot_records() const;
 
   // 获取当前缓存大小
   size_t size() const;
@@ -339,10 +374,10 @@ private:
   void cleanup_thread_main();
 
   // 辅助函数：删除指定节点并维护游标
-  ListIterator erase_node(ListIterator it);
+  ListIterator erase_node(ListIterator it, EraseReason reason);
 
   /// Removal notification: erase_node calls it before unlinking the node.
-  std::function<void(const K &)> on_erase_;
+  std::function<void(const K &, EraseReason)> on_erase_;
 
   // 渐进式过期清理游标，避免每轮都从头全量扫描
   ListIterator expiration_cursor_;
@@ -408,7 +443,7 @@ std::optional<V> LruCache<K, V, ThreadSafe>::get(const K &key) {
       return std::nullopt;
     }
     if (is_expired(*it->second)) {
-      erase_node(it->second);
+      erase_node(it->second, EraseReason::kExpired);
       ++stats_expired_;
       ++stats_misses_;
       return std::nullopt;
@@ -430,7 +465,7 @@ std::optional<V> LruCache<K, V, ThreadSafe>::get(const K &key) {
       return std::nullopt;
     }
     if (is_expired(*it->second)) {
-      erase_node(it->second);
+      erase_node(it->second, EraseReason::kExpired);
       ++stats_expired_;
       ++stats_misses_;
       return std::nullopt;
@@ -475,7 +510,7 @@ void LruCache<K, V, ThreadSafe>::put(const K &key, const V &value, int64_t ttl_m
     cache_list_.push_front(Node(key, value, expiry_time));
     try {
       map_[key] = cache_list_.begin();
-      erase_node(last);
+      erase_node(last, EraseReason::kEvicted);
       ++stats_evictions_;
     } catch (...) {
       cache_list_.pop_front();
@@ -504,7 +539,7 @@ bool LruCache<K, V, ThreadSafe>::remove(const K &key) {
     return false;
   }
 
-  erase_node(it->second);
+  erase_node(it->second, EraseReason::kExplicit);
   ++stats_removes_;
   return true;
 }
@@ -517,6 +552,26 @@ bool LruCache<K, V, ThreadSafe>::contains(const K &key) const {
     return false;
   }
   return !is_expired(*it->second);
+}
+
+template <typename K, typename V, bool ThreadSafe>
+std::optional<size_t> LruCache<K, V, ThreadSafe>::value_size(const K &key) const {
+  std::lock_guard<MutexType> lock(mutex_);
+  auto it = map_.find(key);
+  if (it == map_.end() || is_expired(*it->second)) {
+    return std::nullopt;
+  }
+  return it->second->value.size();
+}
+
+template <typename K, typename V, bool ThreadSafe>
+bool LruCache<K, V, ThreadSafe>::equals(const K &key, const V &expected) const {
+  std::lock_guard<MutexType> lock(mutex_);
+  auto it = map_.find(key);
+  if (it == map_.end() || is_expired(*it->second)) {
+    return false;
+  }
+  return it->second->value == expected;
 }
 
 template <typename K, typename V, bool ThreadSafe>
@@ -582,9 +637,10 @@ void LruCache<K, V, ThreadSafe>::clear() {
 
 template <typename K, typename V, bool ThreadSafe>
 typename LruCache<K, V, ThreadSafe>::ListIterator LruCache<K, V, ThreadSafe>::erase_node(
-    ListIterator it) {
+    ListIterator it, EraseReason reason) {
   if (on_erase_) {
-    on_erase_(it->key); // read-only: the node is still linked here
+    // read-only: the node is still linked here
+    on_erase_(it->key, reason);
   }
   auto next = std::next(it);
   if (expiration_cursor_ == it) {
@@ -607,7 +663,7 @@ size_t LruCache<K, V, ThreadSafe>::cleanup_expired_keys() {
   auto it = cache_list_.begin();
   while (it != cache_list_.end()) {
     if (is_expired(*it)) {
-      it = erase_node(it);
+      it = erase_node(it, EraseReason::kExpired);
       ++removed_count;
       ++stats_expired_;
     } else {
@@ -667,7 +723,7 @@ size_t LruCache<K, V, ThreadSafe>::expire_keys(const std::vector<K> &keys) {
       continue;
     }
 
-    erase_node(node_it);
+    erase_node(node_it, EraseReason::kExpired);
     ++removed_count;
     ++stats_expired_;
   }
@@ -780,6 +836,22 @@ std::map<K, V> LruCache<K, V, ThreadSafe>::get_all() const {
     }
   }
   return result;
+}
+
+template <typename K, typename V, bool ThreadSafe>
+std::vector<std::pair<K, std::pair<V, int64_t>>>
+LruCache<K, V, ThreadSafe>::snapshot_records() const {
+  std::lock_guard<MutexType> lock(mutex_);
+  std::vector<std::pair<K, std::pair<V, int64_t>>> out;
+  out.reserve(map_.size()); // one allocation instead of one map node per entry
+  const int64_t now = current_time_ms(); // one clock read for the whole shard
+  for (const auto &node : cache_list_) {
+    if (node.expiry_time_ms != 0 && now > node.expiry_time_ms) {
+      continue;
+    }
+    out.emplace_back(node.key, std::make_pair(node.value, node.expiry_time_ms));
+  }
+  return out;
 }
 
 } // namespace db

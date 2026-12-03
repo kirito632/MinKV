@@ -213,11 +213,14 @@ private:
   // 辅助函数
   std::string get_snapshot_path(uint64_t lsn) const;
   std::string get_snapshots_dir() const;
+  /// 快照记录：值 + 绝对过期时间（0 = 永不过期）
+  using SnapshotRecord = typename ShardedCache<K, V>::SnapshotRecord;
+
   bool write_snapshot_file(const std::string &filepath,
-                           const std::map<K, V> &data,
+                           const std::vector<std::pair<K, SnapshotRecord>> &data,
                            uint64_t wal_lsn);
   bool read_snapshot_file(const std::string &filepath,
-                          std::map<K, V> &data,
+                          std::map<K, SnapshotRecord> &data,
                           uint64_t &wal_lsn);
   std::vector<std::string> list_snapshot_files() const;
   std::string find_latest_snapshot() const;
@@ -264,7 +267,7 @@ bool SimpleCheckpointManager<K, V>::checkpoint_now() {
     auto cut = cache_->capture_checkpoint_cut();
     std::string snapshot_file = get_snapshot_path(cut.snapshot_lsn);
 
-    if (!write_snapshot_file(snapshot_file, cut.data, cut.snapshot_lsn)) {
+    if (!write_snapshot_file(snapshot_file, cut.records, cut.snapshot_lsn)) {
       std::cerr << "[Checkpoint] Failed to write snapshot file: " << snapshot_file
                 << std::endl;
       return false;
@@ -275,7 +278,7 @@ bool SimpleCheckpointManager<K, V>::checkpoint_now() {
     {
       std::lock_guard<std::mutex> lock(stats_mutex_);
       stats_.last_checkpoint_time = current_time_ms();
-      stats_.last_checkpoint_records = cut.data.size();
+      stats_.last_checkpoint_records = cut.records.size();
       stats_.total_checkpoints++;
       stats_.last_snapshot_file = snapshot_file;
 
@@ -425,7 +428,7 @@ bool SimpleCheckpointManager<K, V>::recover_from_disk() {
   try {
     // 1. 查找最新快照，读取数据和 snapshot_lsn
     std::string latest_snapshot = find_latest_snapshot();
-    std::map<K, V> snapshot_data;
+    std::map<K, SnapshotRecord> snapshot_data;
     uint64_t snapshot_lsn = 0;
 
     if (latest_snapshot.empty()) {
@@ -441,13 +444,25 @@ bool SimpleCheckpointManager<K, V>::recover_from_disk() {
                 << " records from snapshot, lsn=" << snapshot_lsn << std::endl;
 
       // 2. 将快照数据写入 cache（不触发 WAL，直接写分片）
-      for (const auto &[key, value] : snapshot_data) {
-        cache_->put_for_recovery(key, value);
+      //    TTL 一并恢复：停机期间已过期的条目由 put_for_recovery 丢弃。
+      for (const auto &[key, record] : snapshot_data) {
+        cache_->put_for_recovery(key, record.value, record.expire_at_ms);
       }
     }
 
     // 3. 重放 snapshot_lsn 之后的 WAL 条目
     auto entries = cache_->read_wal_after_lsn(snapshot_lsn);
+
+    // 文件顺序 != LSN 顺序：next_lsn() 是原子自增，而 WAL 入队在那之后才拿组
+    // 提交的锁，所以两个写线程可能拿到 5 和 6、却按 6,5 落盘。按文件顺序重放
+    // 会让 DELETE 被它本该覆盖的 PUT 抢先，删掉的 key 又活过来。LSN 是提交顺序，
+    // 重放必须按它排序。
+    std::stable_sort(entries.begin(),
+                     entries.end(),
+                     [](const db::LogEntry &lhs, const db::LogEntry &rhs) {
+                       return lhs.lsn < rhs.lsn;
+                     });
+
     std::cout << "[Recovery] Replaying " << entries.size()
               << " WAL entries after lsn=" << snapshot_lsn << std::endl;
 
@@ -459,11 +474,15 @@ bool SimpleCheckpointManager<K, V>::recover_from_disk() {
         if (entry.op == db::LogEntry::PUT) {
           K key = Serializer<K>::deserialize(entry.key);
           V value = Serializer<V>::deserialize(entry.value);
-          cache_->put_for_recovery(key, value);
+          cache_->put_for_recovery(key, value, entry.expire_at_ms);
           recovered++;
         } else if (entry.op == db::LogEntry::DELETE) {
           K key = Serializer<K>::deserialize(entry.key);
           cache_->remove_for_recovery(key);
+          recovered++;
+        } else if (entry.op == db::LogEntry::CLEAR) {
+          // 逻辑清空：丢弃此前从快照和更早 WAL 恢复出来的全部内容。
+          cache_->clear_for_recovery();
           recovered++;
         }
         if (entry.lsn > max_lsn)
@@ -575,9 +594,11 @@ std::string SimpleCheckpointManager<K, V>::get_snapshots_dir() const {
 }
 
 template <typename K, typename V>
-bool SimpleCheckpointManager<K, V>::write_snapshot_file(const std::string &filepath,
-                                                        const std::map<K, V> &data,
-                                                        uint64_t wal_lsn) {
+bool SimpleCheckpointManager<K, V>::write_snapshot_file(
+    const std::string &filepath,
+    const std::vector<std::pair<K, typename SimpleCheckpointManager<K, V>::SnapshotRecord>>
+        &data,
+    uint64_t wal_lsn) {
   // 先写临时文件，写完后 rename() 到正式路径。
   // rename() 在 Linux 上是原子操作（POSIX 保证），确保即使写入过程中宕机，
   // 也不会产生损坏的快照文件：要么旧快照完整保留，要么新快照完整替换。
@@ -604,6 +625,7 @@ bool SimpleCheckpointManager<K, V>::write_snapshot_file(const std::string &filep
   try {
     // 准备快照头部
     SnapshotHeader header;
+    header.version = 2; // v2 起每条记录带绝对过期时间
     header.record_count = static_cast<uint32_t>(data.size());
     header.wal_lsn = wal_lsn;
     header.timestamp = static_cast<uint64_t>(current_time_ms());
@@ -623,13 +645,15 @@ bool SimpleCheckpointManager<K, V>::write_snapshot_file(const std::string &filep
     std::cout << "[Snapshot] Writing " << data.size() << " records with LSN " << wal_lsn
               << std::endl;
 
-    // 每个 KV 对用 4 个 iovec 片段一次写入，减少 75% 系统调用
-    // iov[0]: key_len(4B), iov[1]: key, iov[2]: value_len(4B), iov[3]: value
-    struct iovec iov[4];
+    // 每个 KV 对用 5 个 iovec 片段一次写入
+    // iov[0]: key_len(4B), iov[1]: key, iov[2]: value_len(4B), iov[3]: value,
+    // iov[4]: expire_at(8B)
+    struct iovec iov[5];
     size_t written_count = 0;
-    for (const auto &[key, value] : data) {
+    for (const auto &[key, record] : data) {
       std::string key_str = minkv::serialize(key);
-      std::string value_str = minkv::serialize(value);
+      std::string value_str = minkv::serialize(record.value);
+      int64_t expire_at_ms = record.expire_at_ms;
 
       uint32_t key_len = static_cast<uint32_t>(key_str.size());
       uint32_t value_len = static_cast<uint32_t>(value_str.size());
@@ -642,10 +666,13 @@ bool SimpleCheckpointManager<K, V>::write_snapshot_file(const std::string &filep
       iov[2].iov_len = sizeof(value_len);
       iov[3].iov_base = const_cast<char *>(value_str.data());
       iov[3].iov_len = value_len;
+      iov[4].iov_base = &expire_at_ms;
+      iov[4].iov_len = sizeof(expire_at_ms);
 
-      // 一次 writev 写入4个片段
-      ssize_t total = key_len + value_len + sizeof(key_len) + sizeof(value_len);
-      if (::writev(fd, iov, 4) != total) {
+      // 一次 writev 写入 5 个片段
+      ssize_t total = key_len + value_len + sizeof(key_len) + sizeof(value_len) +
+                      sizeof(expire_at_ms);
+      if (::writev(fd, iov, 5) != total) {
         std::cerr << "[Snapshot] writev failed at record " << written_count << std::endl;
         close_fd();
         std::filesystem::remove(tmp_filepath);
@@ -684,9 +711,10 @@ bool SimpleCheckpointManager<K, V>::write_snapshot_file(const std::string &filep
 }
 
 template <typename K, typename V>
-bool SimpleCheckpointManager<K, V>::read_snapshot_file(const std::string &filepath,
-                                                       std::map<K, V> &data,
-                                                       uint64_t &wal_lsn) {
+bool SimpleCheckpointManager<K, V>::read_snapshot_file(
+    const std::string &filepath,
+    std::map<K, typename SimpleCheckpointManager<K, V>::SnapshotRecord> &data,
+    uint64_t &wal_lsn) {
   // 使用 raw fd + preadv 替代 ifstream，减少系统调用
   int fd = ::open(filepath.c_str(), O_RDONLY);
   if (fd < 0) {
@@ -721,8 +749,8 @@ bool SimpleCheckpointManager<K, V>::read_snapshot_file(const std::string &filepa
       return false;
     }
 
-    // 验证版本
-    if (header.version != 1) {
+    // 验证版本（v1 无过期时间，v2 起每条记录带 8 字节绝对过期时间）
+    if (header.version != 1 && header.version != 2) {
       std::cerr << "[Snapshot] Unsupported version: " << header.version << std::endl;
       close_fd();
       return false;
@@ -787,10 +815,23 @@ bool SimpleCheckpointManager<K, V>::read_snapshot_file(const std::string &filepa
       }
       file_offset += value_len;
 
+      int64_t expire_at_ms = 0;
+      if (header.version >= 2) {
+        if (::pread(fd, &expire_at_ms, sizeof(expire_at_ms), file_offset) !=
+            static_cast<ssize_t>(sizeof(expire_at_ms))) {
+          std::cerr << "[Snapshot] Failed to read expiry at record " << i << std::endl;
+          close_fd();
+          return false;
+        }
+        file_offset += static_cast<off_t>(sizeof(expire_at_ms));
+      }
+
       // 转换为实际类型
       K key = minkv::deserialize<K>(key_str);
-      V val = minkv::deserialize<V>(value_str);
-      data[key] = val;
+      SnapshotRecord record;
+      record.value = minkv::deserialize<V>(value_str);
+      record.expire_at_ms = expire_at_ms;
+      data[key] = std::move(record);
 
       if ((i + 1) % 10000 == 0) {
         std::cout << "[Snapshot] Progress: " << (i + 1) << "/" << header.record_count
