@@ -183,6 +183,8 @@ public:
 
   /**
    * @brief 获取当前活动 WAL 文件路径
+   *
+   * 返回路径副本，避免与 WAL 轮转共享可变字符串。
    */
   std::string current_wal_path() const;
 

@@ -366,7 +366,8 @@ size_t WriteAheadLog::get_log_size() const {
 }
 
 std::string WriteAheadLog::current_wal_path() const {
-  return wal_file_;
+  std::lock_guard<std::mutex> lock(buffer_mutex_);
+  return std::string(wal_file_);
 }
 
 std::vector<std::string> WriteAheadLog::list_wal_files() const {
@@ -450,28 +451,23 @@ void WriteAheadLog::clear_all() {
 }
 
 std::string WriteAheadLog::serialize_entry(const LogEntry &entry) {
-  // 检查长度限制，防止整型溢出
-  constexpr size_t MAX_STRING_SIZE = std::numeric_limits<uint32_t>::max();
-
-  if (entry.key.size() > MAX_STRING_SIZE) {
-    throw std::invalid_argument("Key too large: " + std::to_string(entry.key.size()) +
-                                " bytes (max: " + std::to_string(MAX_STRING_SIZE) + ")");
+  // The size prefix covers the entire record body, including its fixed fields.
+  constexpr size_t kFixedBodySize = 1 + 4 + 4 + 8 + 8 + 8 + 4;
+  constexpr size_t kMaxPayloadSize =
+      std::numeric_limits<uint32_t>::max() - kFixedBodySize;
+  if (entry.key.size() > kMaxPayloadSize ||
+      entry.value.size() > kMaxPayloadSize - entry.key.size()) {
+    throw std::invalid_argument("WAL entry exceeds the record size limit");
   }
-
-  if (entry.value.size() > MAX_STRING_SIZE) {
-    throw std::invalid_argument("Value too large: " + std::to_string(entry.value.size()) +
-                                " bytes (max: " + std::to_string(MAX_STRING_SIZE) + ")");
-  }
+  const auto entry_size =
+      static_cast<uint32_t>(kFixedBodySize + entry.key.size() + entry.value.size());
 
   std::string data;
   // 预留空间减少 reallocation
   // 格式: entry_size(4B) + op(1B) + key_len(4B) + key + value_len(4B) + value +
   // timestamp(8B) + lsn(8B) + expire_at(8B) + checksum(4B)
-  data.reserve(4 + 1 + 4 + entry.key.size() + 4 + entry.value.size() + 8 + 8 + 8 + 4);
-
-  // 预留空间用于条目大小（稍后回填）
-  size_t size_offset = data.size();
-  data.append(4, '\0');
+  data.reserve(sizeof(entry_size) + entry_size);
+  data.append(reinterpret_cast<const char *>(&entry_size), sizeof(entry_size));
 
   // 写入操作类型
   data.push_back(static_cast<char>(static_cast<uint8_t>(entry.op)));
@@ -502,10 +498,6 @@ std::string WriteAheadLog::serialize_entry(const LogEntry &entry) {
   // 写入校验和（覆盖 key/value/expire）
   uint32_t checksum = entry.compute_checksum_with_expiry();
   data.append(reinterpret_cast<const char *>(&checksum), sizeof(checksum));
-
-  // 回填条目大小（不包括大小字段本身）
-  uint32_t entry_size = static_cast<uint32_t>(data.size() - 4);
-  std::memcpy(&data[size_offset], &entry_size, 4);
 
   return data;
 }
