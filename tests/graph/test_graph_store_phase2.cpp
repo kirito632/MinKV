@@ -221,8 +221,7 @@ bool test_graphrag_result_ordering() {
 
   // Single-query: serial & parallel must match, shortest hop overrides deeper paths.
   const std::vector<std::string> expected_single = {
-      "seed_high", "seed_low", "a", "bridge", "close_to_low", "mid", "shared", "z",
-      "far"};
+      "seed_high", "seed_low", "a", "bridge", "close_to_low", "mid", "shared", "z", "far"};
   CHECK(ids(gs.GraphRAGQuery({1.0f, 0.0f}, 2, 2)) == expected_single,
         "Single-query serial keeps vector seeds first and sorts expansions by hop/id");
   CHECK(ids(gs.GraphRAGQuery({1.0f, 0.0f}, 2, 2)) == expected_single,
@@ -344,7 +343,8 @@ bool test_graphrag_ordering_missing_nodes_and_ann() {
     CHECK(kv->enable_ann_index(ann_config), "Enable cosine ANN index for ordering test");
 
     GraphStore parallel_gs(kv, 2);
-    for (const auto &id : {"seed_high", "seed_low", "seed_y", "a", "z", "shared", "far"}) {
+    for (const auto &id :
+         {"seed_high", "seed_low", "seed_y", "a", "z", "shared", "far"}) {
       parallel_gs.AddNode({id, "{}"});
     }
     parallel_gs.SetNodeEmbedding("seed_high", {1.0f, 0, 0, 0, 0, 0, 0, 0});

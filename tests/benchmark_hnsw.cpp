@@ -729,14 +729,8 @@ int run_real_matrix(const char *train_path,
   for (size_t M : M_list) {
     for (size_t run = 0; run < build_runs; ++run) {
       std::printf("\n=== matrix M=%zu build_run=%zu/%zu ===\n", M, run + 1, build_runs);
-      const int status = run_real(train_path,
-                                  query_path,
-                                  M,
-                                  ef_list,
-                                  max_train,
-                                  max_queries,
-                                  10,
-                                  rounds);
+      const int status = run_real(
+          train_path, query_path, M, ef_list, max_train, max_queries, 10, rounds);
       if (status != 0) {
         return status;
       }
