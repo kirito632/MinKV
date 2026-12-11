@@ -7,6 +7,8 @@
  *   benchmark_hnsw                 # fixed suite, one row per dataset
  *   benchmark_hnsw <k> <ef> <q>    # same suite with custom parameters
  *   benchmark_hnsw sweep <clustered|uniform> <N> <dim> <M> <ef,ef,...>
+ *   benchmark_hnsw matrix <train.bin> <query.bin> <M,...> <ef,...> [max_train]
+ *                    [max_q] [rounds_per_index] [build_runs]
  *
  * Every number in docs/HNSW_DESIGN.md should be reachable from this binary.
  * Build it in Release; a Debug build inflates both columns by roughly 7x.
@@ -712,6 +714,37 @@ int run_real(const char *train_path,
   return 0;
 }
 
+int run_real_matrix(const char *train_path,
+                    const char *query_path,
+                    const std::vector<size_t> &M_list,
+                    const std::vector<size_t> &ef_list,
+                    size_t max_train,
+                    size_t max_queries,
+                    size_t rounds,
+                    size_t build_runs) {
+  if (M_list.empty() || ef_list.empty() || build_runs == 0) {
+    std::printf("M, ef, and build_runs must be non-empty/non-zero\n");
+    return 2;
+  }
+  for (size_t M : M_list) {
+    for (size_t run = 0; run < build_runs; ++run) {
+      std::printf("\n=== matrix M=%zu build_run=%zu/%zu ===\n", M, run + 1, build_runs);
+      const int status = run_real(train_path,
+                                  query_path,
+                                  M,
+                                  ef_list,
+                                  max_train,
+                                  max_queries,
+                                  10,
+                                  rounds);
+      if (status != 0) {
+        return status;
+      }
+    }
+  }
+  return 0;
+}
+
 // ---------------------------------------------------------------------
 // qrels mode: does the approximation error change ranked relevance?
 //
@@ -1050,6 +1083,30 @@ int main(int argc, char **argv) {
                     max_queries,
                     10,
                     rounds);
+  }
+
+  if (argc > 1 && std::string(argv[1]) == "matrix") {
+    // matrix <train.bin> <query.bin> <M,...> <ef,...> [max_train] [max_q]
+    //        [rounds_per_index] [build_runs]
+    if (argc < 6) {
+      std::printf(
+          "usage: %s matrix <train.bin> <query.bin> <M,...> <ef,...> [max_train] "
+          "[max_q] [rounds_per_index] [build_runs]\n",
+          argv[0]);
+      return 2;
+    }
+    const size_t max_train = argc > 6 ? static_cast<size_t>(std::stoul(argv[6])) : 0;
+    const size_t max_queries = argc > 7 ? static_cast<size_t>(std::stoul(argv[7])) : 200;
+    const size_t rounds = argc > 8 ? static_cast<size_t>(std::stoul(argv[8])) : 5;
+    const size_t build_runs = argc > 9 ? static_cast<size_t>(std::stoul(argv[9])) : 3;
+    return run_real_matrix(argv[2],
+                           argv[3],
+                           parse_list(argv[4]),
+                           parse_list(argv[5]),
+                           max_train,
+                           max_queries,
+                           rounds,
+                           build_runs);
   }
 
   if (argc > 1 && std::string(argv[1]) == "concurrent") {

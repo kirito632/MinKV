@@ -102,9 +102,8 @@ static bool test_graphrag_association() {
   // 构造三个节点的 embedding
   // Elon_Musk 的 embedding 作为基准
   auto emb_musk = random_unit_vec(DIM, 1);
-  // SpaceX 和 Starship 用不同方向（语义不同）
+  // SpaceX uses a separate direction; Starship intentionally has no embedding.
   auto emb_spacex = random_unit_vec(DIM, 2);
-  auto emb_starship = random_unit_vec(DIM, 3);
 
   // 插入节点
   gs.AddNode({"Elon_Musk", R"({"role":"CEO","desc":"Tesla & SpaceX founder"})"});
@@ -114,7 +113,6 @@ static bool test_graphrag_association() {
   // 设置 embedding
   gs.SetNodeEmbedding("Elon_Musk", emb_musk);
   gs.SetNodeEmbedding("SpaceX", emb_spacex);
-  gs.SetNodeEmbedding("Starship", emb_starship);
 
   // 插入边：Musk --founded--> SpaceX --product--> Starship
   gs.AddEdge({"Elon_Musk", "SpaceX", "founded", 1.0f, ""});
