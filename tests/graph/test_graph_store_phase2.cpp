@@ -175,6 +175,208 @@ bool test_delete_node_removes_embedding() {
   return true;
 }
 
+bool test_graphrag_result_ordering() {
+  auto kv = make_kv();
+  GraphStore gs(kv, 0);
+  GraphStore parallel_gs(kv, 4);
+
+  for (const auto &id : {"seed_high",
+                         "seed_low",
+                         "seed_y",
+                         "a",
+                         "bridge",
+                         "close_to_low",
+                         "z",
+                         "shared",
+                         "mid",
+                         "far",
+                         "q"}) {
+    gs.AddNode({id, "{}"});
+  }
+  gs.SetNodeEmbedding("seed_high", {1.0f, 0.0f});
+  gs.SetNodeEmbedding("seed_low", {0.8f, 0.6f});
+  gs.SetNodeEmbedding("seed_y", {0.0f, 1.0f});
+  // Cross-seed edges ensure a seed reached from another seed stays in its seed slot.
+  gs.AddEdge({"seed_high", "seed_low", "LINK", 1.0f, ""});
+  gs.AddEdge({"seed_low", "seed_high", "LINK", 1.0f, ""});
+  gs.AddEdge({"seed_high", "z", "LINK", 1.0f, ""});
+  gs.AddEdge({"seed_high", "shared", "LINK", 1.0f, ""});
+  gs.AddEdge({"seed_high", "bridge", "LINK", 1.0f, ""});
+  gs.AddEdge({"bridge", "close_to_low", "LINK", 1.0f, ""});
+  gs.AddEdge({"seed_low", "a", "LINK", 1.0f, ""});
+  gs.AddEdge({"seed_low", "mid", "LINK", 1.0f, ""});
+  gs.AddEdge({"seed_low", "close_to_low", "LINK", 1.0f, ""});
+  gs.AddEdge({"mid", "shared", "LINK", 1.0f, ""});
+  gs.AddEdge({"mid", "far", "LINK", 1.0f, ""});
+  gs.AddEdge({"seed_y", "q", "LINK", 1.0f, ""});
+
+  auto ids = [](const std::vector<Node> &nodes) {
+    std::vector<std::string> result;
+    result.reserve(nodes.size());
+    for (const auto &node : nodes) {
+      result.push_back(node.node_id);
+    }
+    return result;
+  };
+
+  // Single-query: serial & parallel must match, shortest hop overrides deeper paths.
+  const std::vector<std::string> expected_single = {
+      "seed_high", "seed_low", "a", "bridge", "close_to_low", "mid", "shared", "z", "far"};
+  CHECK(ids(gs.GraphRAGQuery({1.0f, 0.0f}, 2, 2)) == expected_single,
+        "Single-query serial keeps vector seeds first and sorts expansions by hop/id");
+  CHECK(ids(gs.GraphRAGQuery({1.0f, 0.0f}, 2, 2)) == expected_single,
+        "Single-query serial result order is repeatable");
+  for (int i = 0; i < 5; ++i) {
+    CHECK(ids(parallel_gs.GraphRAGQuery({1.0f, 0.0f}, 2, 2)) == expected_single,
+          "Single-query parallel result order matches serial and is repeatable");
+  }
+
+  // hop_depth == 0: returns only seeds in similarity order.
+  const std::vector<std::string> expected_zero_hop = {"seed_high", "seed_low"};
+  CHECK(ids(gs.GraphRAGQuery({1.0f, 0.0f}, 2, 0)) == expected_zero_hop,
+        "Single-query serial hop_depth=0 returns only seeds");
+  CHECK(ids(parallel_gs.GraphRAGQuery({1.0f, 0.0f}, 2, 0)) == expected_zero_hop,
+        "Single-query parallel hop_depth=0 returns only seeds");
+
+  // Batch query (top_k=1): deduplicates repeated query seeds in input order.
+  const std::vector<std::vector<float>> queries_k1 = {
+      {1.0f, 0.0f}, {1.0f, 0.0f}, {0.0f, 1.0f}};
+  const std::vector<std::string> expected_batch_k1 = {"seed_high",
+                                                      "seed_y",
+                                                      "bridge",
+                                                      "q",
+                                                      "seed_low",
+                                                      "shared",
+                                                      "z",
+                                                      "a",
+                                                      "close_to_low",
+                                                      "mid"};
+  CHECK(ids(gs.GraphRAGQuery(queries_k1, 1, 2)) == expected_batch_k1,
+        "Batch serial (top_k=1) deduplicates seeds in input order and sorts expansions");
+  for (int i = 0; i < 5; ++i) {
+    CHECK(ids(parallel_gs.GraphRAGQuery(queries_k1, 1, 2)) == expected_batch_k1,
+          "Batch parallel (top_k=1) matches serial regardless of thread scheduling");
+  }
+
+  // Batch query (top_k=2): overlapping seeds across distinct queries keep first-seen
+  // input order (seed_y, seed_low from query 0; seed_high from query 1).
+  const std::vector<std::vector<float>> queries_k2 = {
+      {0.0f, 1.0f}, {1.0f, 0.0f}, {0.0f, 1.0f}};
+  const std::vector<std::string> expected_batch_k2 = {"seed_y",
+                                                      "seed_low",
+                                                      "seed_high",
+                                                      "a",
+                                                      "bridge",
+                                                      "close_to_low",
+                                                      "mid",
+                                                      "q",
+                                                      "shared",
+                                                      "z",
+                                                      "far"};
+  CHECK(ids(gs.GraphRAGQuery(queries_k2, 2, 2)) == expected_batch_k2,
+        "Batch serial (top_k=2) preserves input-order seed dedup and sorted expansions");
+  for (int i = 0; i < 5; ++i) {
+    CHECK(ids(parallel_gs.GraphRAGQuery(queries_k2, 2, 2)) == expected_batch_k2,
+          "Batch parallel (top_k=2) matches serial and is repeatable");
+  }
+
+  // Batch hop_depth == 0: returns only deduplicated seeds in input order.
+  const std::vector<std::string> expected_batch_zero = {
+      "seed_y", "seed_low", "seed_high"};
+  CHECK(ids(gs.GraphRAGQuery(queries_k2, 2, 0)) == expected_batch_zero,
+        "Batch serial hop_depth=0 returns only deduplicated seeds");
+  CHECK(ids(parallel_gs.GraphRAGQuery(queries_k2, 2, 0)) == expected_batch_zero,
+        "Batch parallel hop_depth=0 returns only deduplicated seeds");
+
+  PASS("GraphRAG result ordering is stable (serial/parallel, single/batch, hop=0)");
+  return true;
+}
+
+bool test_graphrag_ordering_missing_nodes_and_ann() {
+  auto ids = [](const std::vector<Node> &nodes) {
+    std::vector<std::string> result;
+    result.reserve(nodes.size());
+    for (const auto &node : nodes) {
+      result.push_back(node.node_id);
+    }
+    return result;
+  };
+
+  // Part 1: Missing nodes (no n: record) are skipped without breaking order.
+  {
+    auto kv = make_kv();
+    GraphStore gs(kv, 0);
+    GraphStore parallel_gs(kv, 2);
+
+    gs.AddNode({"real_seed", "{}"});
+    gs.AddNode({"ghost_child", "{}"});
+    gs.AddNode({"real_nb", "{}"});
+    gs.SetNodeEmbedding("ghost_seed", {1.0f, 0.0f});
+    gs.SetNodeEmbedding("real_seed", {0.8f, 0.6f});
+    gs.AddEdge({"ghost_seed", "ghost_child", "LINK", 1.0f, ""});
+    gs.AddEdge({"real_seed", "ghost_nb", "LINK", 1.0f, ""});
+    gs.AddEdge({"real_seed", "real_nb", "LINK", 1.0f, ""});
+
+    const std::vector<std::string> expected = {"real_seed", "ghost_child", "real_nb"};
+    CHECK(ids(gs.GraphRAGQuery({1.0f, 0.0f}, 2, 1)) == expected,
+          "Single serial skips missing seed/neighbor while preserving order");
+    CHECK(ids(parallel_gs.GraphRAGQuery({1.0f, 0.0f}, 2, 2)) == expected,
+          "Single parallel skips missing seed/neighbor while preserving order");
+
+    const std::vector<std::vector<float>> batch_q = {{1.0f, 0.0f}, {0.8f, 0.6f}};
+    CHECK(ids(gs.GraphRAGQuery(batch_q, 2, 1)) == expected,
+          "Batch serial skips missing seed/neighbor while preserving order");
+    CHECK(ids(parallel_gs.GraphRAGQuery(batch_q, 2, 1)) == expected,
+          "Batch parallel skips missing seed/neighbor while preserving order");
+
+    const std::vector<std::string> expected_zero = {"real_seed"};
+    CHECK(ids(gs.GraphRAGQuery({1.0f, 0.0f}, 2, 0)) == expected_zero,
+          "hop_depth=0 skips missing seed");
+  }
+
+  // Part 2: Cosine-HNSW ANN path preserves deterministic result ordering.
+  {
+    auto kv = make_kv();
+    GraphKVStore::AnnConfig ann_config;
+    ann_config.dim = 8;
+    ann_config.ef_search = 32;
+    CHECK(kv->enable_ann_index(ann_config), "Enable cosine ANN index for ordering test");
+
+    GraphStore parallel_gs(kv, 2);
+    for (const auto &id :
+         {"seed_high", "seed_low", "seed_y", "a", "z", "shared", "far"}) {
+      parallel_gs.AddNode({id, "{}"});
+    }
+    parallel_gs.SetNodeEmbedding("seed_high", {1.0f, 0, 0, 0, 0, 0, 0, 0});
+    parallel_gs.SetNodeEmbedding("seed_low", {0.8f, 0.6f, 0, 0, 0, 0, 0, 0});
+    parallel_gs.SetNodeEmbedding("seed_y", {0, 1.0f, 0, 0, 0, 0, 0, 0});
+    parallel_gs.AddEdge({"seed_high", "seed_low", "LINK", 1.0f, ""});
+    parallel_gs.AddEdge({"seed_high", "z", "LINK", 1.0f, ""});
+    parallel_gs.AddEdge({"seed_high", "shared", "LINK", 1.0f, ""});
+    parallel_gs.AddEdge({"seed_low", "a", "LINK", 1.0f, ""});
+    parallel_gs.AddEdge({"a", "far", "LINK", 1.0f, ""});
+
+    const std::vector<float> qx = {1.0f, 0, 0, 0, 0, 0, 0, 0};
+    const std::vector<float> qy = {0, 1.0f, 0, 0, 0, 0, 0, 0};
+    auto ann_hits = kv->vectorSearchGraph(qx, 2);
+    CHECK(ann_hits.has_value() && ann_hits->size() == 2,
+          "ANN fast path is active for GraphStore vector search");
+
+    const std::vector<std::string> expected_ann_single = {
+        "seed_high", "seed_low", "a", "shared", "z", "far"};
+    CHECK(ids(parallel_gs.GraphRAGQuery(qx, 2, 2)) == expected_ann_single,
+          "ANN single query keeps seeds first and sorts expansions by hop/id");
+
+    const std::vector<std::string> expected_ann_batch = {
+        "seed_y", "seed_high", "seed_low", "shared", "z", "a"};
+    CHECK(ids(parallel_gs.GraphRAGQuery({qy, qx}, 1, 2)) == expected_ann_batch,
+          "ANN batch query keeps input-order seeds first and sorts expansions");
+  }
+
+  PASS("GraphRAG result ordering handles missing nodes and ANN path");
+  return true;
+}
+
 // ── Arbitrary 生成器
 // ──────────────────────────────────────────────────────────
 
@@ -435,6 +637,9 @@ int main() {
   run(test_adj_empty_neighbors, "adj_empty_neighbors");
   run(test_delete_node_cascades_adj, "delete_node_cascades_adj");
   run(test_delete_node_removes_embedding, "delete_node_removes_embedding");
+  run(test_graphrag_result_ordering, "graphrag_result_ordering");
+  run(test_graphrag_ordering_missing_nodes_and_ann,
+      "graphrag_ordering_missing_nodes_and_ann");
 
   std::cout << "\n=== Unit Test Results: " << passed << " passed, " << failed
             << " failed ===\n";

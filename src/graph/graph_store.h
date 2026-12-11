@@ -158,6 +158,7 @@ public:
    * SearchSimilarNodes 找到 vector_top_k 个入口节点
    * 对每个入口节点做 KHopNeighbors(hop_depth) 扩展上下文
    * 加载所有涉及节点的完整属性，去重后返回
+   * 返回顺序：向量入口按相似度降序在前；扩展节点按最短 hop、node_id 排序。
    *
    * 用途：把图结构知识注入 LLM 的 prompt，提升回答质量
    */
@@ -171,11 +172,12 @@ public:
    * @param query_embeddings  批量查询向量，每个向量代表一个待检索的实体
    * @param vector_top_k      每个向量检索的入口节点数
    * @param hop_depth         图遍历深度
-   * @return                  合并去重后的节点列表
+   * @return                  合并去重后的节点列表；入口按 query 输入顺序在前，扩展节点
+   *                          按最短 hop、node_id 排序
    *
    * 核心流程:
    *  1. 并发向量检索: 对每个 query_embedding 并发调用 SearchSimilarNodes
-   *  2. 结果合并: 使用 std::unordered_set 去重所有入口节点
+   *  2. 结果合并: 按 query 输入顺序合并并去重入口节点
    *  3. 并发图遍历: 对所有入口节点并发执行 KHopNeighbors
    */
   std::vector<Node> GraphRAGQuery(const std::vector<std::vector<float>> &query_embeddings,

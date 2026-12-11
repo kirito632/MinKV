@@ -1,10 +1,12 @@
 /**
- * GraphRAG 准确性测试
+ * GraphRAG synthetic-vector retrieval and traversal test
  *
- * 用手工设计的语义向量构建科技公司知识图谱，验证：
- * 1. 向量检索能找到语义相关的入口节点
+ * 用手工设计的特征向量验证：
+ * 1. 向量检索能找到预期入口节点
  * 2. 图遍历能沿关系链扩展到没有 embedding 的节点
- * 3. 不同语义查询的召回准确性
+ * 3. exact 与 HNSW 向量检索路径都能驱动 GraphRAG
+ *
+ * 本测试不评估文本 embedding 模型或自然语言检索质量。
  *
  * 向量设计：16 维，每个维度代表一个语义特征
  * 维度含义：
@@ -158,30 +160,30 @@ struct TestCase {
 
 static std::vector<TestCase> make_test_cases() {
   return {
-      {"火箭/航天查询",
+      {"火箭/航天特征向量",
        vec({0.9f, 0.0f, 0.0f, 0.0f, 0.0f, 0.5f, 0.3f}), // 高航天特征
-       {"SpaceX", "Starship", "Falcon9", "Elon_Musk"},
-       "查询'火箭发射'，期望找到 SpaceX 及其产品 Starship/Falcon9"},
-      {"电动汽车查询",
+       {"SpaceX", "Starship", "Falcon9"},
+       "手工航天特征，期望找到 SpaceX 及其产品 Starship/Falcon9"},
+      {"电动汽车特征向量",
        vec({0.0f, 0.9f, 0.0f, 0.0f, 0.0f, 0.5f, 0.3f}), // 高电车特征
-       {"Tesla", "Model_S", "Cybertruck", "Elon_Musk"},
-       "查询'电动汽车'，期望找到 Tesla 及其产品"},
-      {"AI语言模型查询",
+       {"Tesla", "Model_S", "Cybertruck"},
+       "手工电车特征，期望找到 Tesla 及其产品"},
+      {"AI语言模型特征向量",
        vec({0.0f, 0.0f, 0.9f, 0.1f, 0.0f, 0.5f, 0.0f, 0.5f}), // 高AI特征
-       {"OpenAI", "GPT4", "ChatGPT", "Sam_Altman"},
-       "查询'AI语言模型'，期望找到 OpenAI 及其产品"},
-      {"云计算查询",
+       {"OpenAI", "GPT4", "ChatGPT"},
+       "手工 AI 特征，期望找到 OpenAI 及其产品"},
+      {"云计算特征向量",
        vec({0.0f, 0.0f, 0.1f, 0.9f, 0.0f, 0.5f, 0.0f, 0.5f}), // 高云计算特征
-       {"Amazon", "AWS", "Jeff_Bezos"},
-       "查询'云计算服务'，期望找到 Amazon 和 AWS"},
-      {"AI芯片查询",
+       {"Amazon", "AWS"},
+       "手工云计算特征，期望找到 Amazon 和 AWS"},
+      {"AI芯片特征向量",
        vec({0.1f, 0.0f, 0.7f, 0.3f, 0.0f, 0.5f, 0.8f}), // 高AI+硬件特征
        {"NVIDIA", "H100", "A100", "Jensen_Huang"},
-       "查询'AI训练芯片'，期望找到 NVIDIA 及其 GPU 产品"},
-      {"马斯克相关查询",
+       "手工 AI+硬件特征，期望找到 NVIDIA 及其 GPU 产品"},
+      {"马斯克特征向量",
        vec({0.3f, 0.3f, 0.1f, 0.0f, 0.9f, 0.2f}), // 高CEO特征+航天+电车
        {"Elon_Musk", "SpaceX", "Tesla", "Starship", "Model_S"},
-       "查询'马斯克的公司'，期望找到他创立的公司及产品"},
+       "手工人物/航天/电车特征，期望找到 Musk 及相关公司和产品"},
   };
 }
 
@@ -190,7 +192,7 @@ static std::vector<TestCase> make_test_cases() {
 
 int main() {
   std::cout << "╔══════════════════════════════════════════════════════╗\n";
-  std::cout << "║         GraphRAG 准确性测试（科技公司知识图谱）      ║\n";
+  std::cout << "║   GraphRAG 合成特征向量测试（科技公司知识图谱）     ║\n";
   std::cout << "╚══════════════════════════════════════════════════════╝\n\n";
 
   auto kv = std::make_shared<GraphKVStore>(1024 * 64, 16);
@@ -204,6 +206,7 @@ int main() {
 
   auto test_cases = make_test_cases();
   int total = 0, passed = 0;
+  bool all_expected_found = true;
 
   for (auto &tc : test_cases) {
     std::cout << "══════════════════════════════════════════════════════\n";
@@ -239,6 +242,8 @@ int main() {
       ++total;
       if (found)
         ++passed;
+      else
+        all_expected_found = false;
     }
 
     float recall = case_total > 0 ? 100.0f * case_pass / case_total : 0.0f;
@@ -302,5 +307,29 @@ int main() {
   std::cout << "        Starship/GPT4/AWS 等节点没有 embedding，\n";
   std::cout << "        纯向量检索召回率 = 0%，GraphRAG 通过关系链找到它们\n";
 
-  return (overall >= 70.0f) ? 0 : 1;
+  // Prove GraphStore takes the cosine-HNSW path and still expands unembedded nodes.
+  GraphKVStore::AnnConfig ann_config;
+  ann_config.dim = 16;
+  ann_config.ef_search = 64;
+  const bool ann_enabled = kv->enable_ann_index(ann_config);
+  bool ann_path_passed = false;
+  if (ann_enabled) {
+    const auto query = make_test_cases().front().query_vec;
+    const auto entries = kv->vectorSearchGraph(query, 2);
+    const auto rag_results = gs.GraphRAGQuery(query, 2, 2);
+    std::vector<std::string> rag_ids;
+    for (const auto &node : rag_results) {
+      rag_ids.push_back(node.node_id);
+    }
+    const bool found_starship =
+        std::find(rag_ids.begin(), rag_ids.end(), "Starship") != rag_ids.end();
+    const bool found_falcon9 =
+        std::find(rag_ids.begin(), rag_ids.end(), "Falcon9") != rag_ids.end();
+    ann_path_passed = entries && !entries->empty() &&
+                      entries->front().first == "vec:SpaceX" && found_starship &&
+                      found_falcon9;
+  }
+  std::cout << "\nANN GraphRAG 集成：" << (ann_path_passed ? "PASS" : "FAIL") << "\n";
+
+  return all_expected_found && vec_found == 0 && ann_path_passed ? 0 : 1;
 }

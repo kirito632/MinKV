@@ -112,6 +112,9 @@ gs.AddEdge({"SpaceX",    "Starship", "product"});
 auto results = gs.GraphRAGQuery(query_vec, /*top_k=*/3, /*hop_depth=*/2);
 ```
 
+GraphRAG 返回时先列出向量检索入口（按相似度降序），再列出扩展节点（按最短 hop
+距离、节点 ID 排序）；不会截断扩展结果。
+
 关键实现包括二进制邻接表、线程池并发 BFS，以及崩溃后可通过 `RebuildAdjacencyList()` 重建邻接关系。GraphRAG 对照实验和运行方式见 [`docs/tests/graph_function_test.md`](docs/tests/graph_function_test.md)。
 
 ---
