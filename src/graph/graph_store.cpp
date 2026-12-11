@@ -643,14 +643,9 @@ std::vector<std::pair<std::string, float>> GraphStore::SearchSimilarNodesExact(
  * GraphRAG 两阶段查询
  *
  * SearchSimilarNodes 找到 vector_top_k 个入口节点
- * 对每个入口节点并发做 KHopNeighbors(hop_depth) 扩展，合并去重
- *   - 每个入口节点的 BFS 用 std::async 独立启动
- *   - BFS 是纯读操作，ShardedCache 的 shared_lock 支持并发读，无锁竞争
- *   - 结果合并用 mutex 保护，合并开销远小于 BFS 本身
- * 加载所有节点的完整属性，跳过不存在的节点
- *
- * 并发收益：top_k 个入口节点的 BFS 从串行变并行，
- * 在多核机器上延迟接近单次 BFS，而非 top_k 倍。
+ * 对每个入口节点做 KHopNeighbors(hop_depth) 扩展上下文（满足条件时通过线程池并发）
+ * 入口节点按向量相似度降序排在前面，扩展节点按最短 hop 距离、node_id 排序，
+ * 最后加载完整节点属性并跳过不存在的节点。
  */
 std::vector<Node> GraphStore::GraphRAGQuery(const std::vector<float> &query_embedding,
                                             int vector_top_k,
@@ -660,44 +655,71 @@ std::vector<Node> GraphStore::GraphRAGQuery(const std::vector<float> &query_embe
   if (entries.empty())
     return {};
 
+  std::vector<std::string> entry_ids;
+  entry_ids.reserve(entries.size());
+  std::unordered_set<std::string> entry_id_set;
+  for (const auto &[entry_id, score] : entries) {
+    if (entry_id_set.insert(entry_id).second) {
+      entry_ids.push_back(entry_id);
+    }
+  }
+
   // 并发 K-hop 扩展
   // 策略：有线程池 且 入口节点 > 1 且 hop_depth >= 2 时并发，否则串行
   // 线程池预创建线程，消除 std::async 每次创建线程的 50~200μs 开销
   const bool use_parallel =
-      thread_pool_ && (static_cast<int>(entries.size()) > 1) && (hop_depth >= 2);
-
-  std::unordered_set<std::string> all_node_ids;
-  for (const auto &[entry_id, score] : entries) {
-    all_node_ids.insert(entry_id);
-  }
+      thread_pool_ && (static_cast<int>(entry_ids.size()) > 1) && (hop_depth >= 2);
+  std::unordered_map<std::string, int> expansion_depths;
 
   if (use_parallel) {
     // 并发路径：通过线程池提交 BFS 任务
     // BFS 是纯读操作，ShardedCache 的 shared_lock 支持并发读，无锁竞争
     std::vector<std::future<std::unordered_map<std::string, int>>> futures;
-    futures.reserve(entries.size());
-    for (const auto &[entry_id, score] : entries) {
+    futures.reserve(entry_ids.size());
+    for (const auto &entry_id : entry_ids) {
       futures.push_back(thread_pool_->submit(
           [this, entry_id, hop_depth]() { return KHopNeighbors(entry_id, hop_depth); }));
     }
     for (auto &fut : futures) {
       for (const auto &[nb_id, dist] : fut.get()) {
-        all_node_ids.insert(nb_id);
+        if (entry_id_set.count(nb_id) == 0) {
+          auto [it, inserted] = expansion_depths.emplace(nb_id, dist);
+          if (!inserted && dist < it->second) {
+            it->second = dist;
+          }
+        }
       }
     }
   } else {
     // 串行路径：单入口、浅 hop 或无线程池时使用
-    for (const auto &[entry_id, score] : entries) {
+    for (const auto &entry_id : entry_ids) {
       for (const auto &[nb_id, dist] : KHopNeighbors(entry_id, hop_depth)) {
-        all_node_ids.insert(nb_id);
+        if (entry_id_set.count(nb_id) == 0) {
+          auto [it, inserted] = expansion_depths.emplace(nb_id, dist);
+          if (!inserted && dist < it->second) {
+            it->second = dist;
+          }
+        }
       }
     }
   }
 
-  // 加载完整节点属性，跳过不存在的节点
+  std::vector<std::string> ordered_ids = std::move(entry_ids);
+  std::vector<std::pair<int, std::string>> expansion_ids;
+  expansion_ids.reserve(expansion_depths.size());
+  for (const auto &[node_id, depth] : expansion_depths) {
+    expansion_ids.emplace_back(depth, node_id);
+  }
+  std::sort(expansion_ids.begin(), expansion_ids.end());
+  ordered_ids.reserve(ordered_ids.size() + expansion_ids.size());
+  for (const auto &[depth, node_id] : expansion_ids) {
+    ordered_ids.push_back(node_id);
+  }
+
+  // 加载完整节点属性，保持入口优先和扩展结果的稳定顺序
   std::vector<Node> result;
-  result.reserve(all_node_ids.size());
-  for (const auto &node_id : all_node_ids) {
+  result.reserve(ordered_ids.size());
+  for (const auto &node_id : ordered_ids) {
     auto node = GetNode(node_id);
     if (node) {
       result.push_back(std::move(*node));
@@ -715,7 +737,7 @@ namespace graph {
  *
  * 核心流程:
  *  1. 并发向量检索: 对每个 query_embedding 并发调用 SearchSimilarNodes
- *  2. 结果合并: 使用 std::unordered_set 去重所有入口节点
+ *  2. 结果合并: 按 query 输入顺序合并并去重入口节点
  *  3. 并发图遍历: 对所有入口节点并发执行 KHopNeighbors
  */
 std::vector<Node> GraphStore::GraphRAGQuery(
@@ -727,7 +749,8 @@ std::vector<Node> GraphStore::GraphRAGQuery(
   }
 
   // 并发向量检索入口节点
-  std::unordered_set<std::string> all_entry_node_ids;
+  std::vector<std::string> all_entry_node_ids;
+  std::unordered_set<std::string> seen_entry_node_ids;
   const bool use_parallel_search = thread_pool_ && (query_embeddings.size() > 1);
 
   if (use_parallel_search) {
@@ -742,7 +765,9 @@ std::vector<Node> GraphStore::GraphRAGQuery(
 
     for (auto &fut : search_futures) {
       for (const auto &[node_id, score] : fut.get()) {
-        all_entry_node_ids.insert(node_id);
+        if (seen_entry_node_ids.insert(node_id).second) {
+          all_entry_node_ids.push_back(node_id);
+        }
       }
     }
   } else {
@@ -750,7 +775,9 @@ std::vector<Node> GraphStore::GraphRAGQuery(
     for (const auto &embedding : query_embeddings) {
       auto entries = SearchSimilarNodes(embedding, vector_top_k);
       for (const auto &[node_id, score] : entries) {
-        all_entry_node_ids.insert(node_id);
+        if (seen_entry_node_ids.insert(node_id).second) {
+          all_entry_node_ids.push_back(node_id);
+        }
       }
     }
   }
@@ -760,9 +787,9 @@ std::vector<Node> GraphStore::GraphRAGQuery(
   }
 
   // 并发 K-hop 扩展
-  std::unordered_set<std::string> all_node_ids = all_entry_node_ids; // 包含所有入口节点
   const bool use_parallel_bfs =
       thread_pool_ && (all_entry_node_ids.size() > 1) && (hop_depth >= 1);
+  std::unordered_map<std::string, int> expansion_depths;
 
   if (use_parallel_bfs) {
     std::vector<std::future<std::unordered_map<std::string, int>>> bfs_futures;
@@ -774,7 +801,12 @@ std::vector<Node> GraphStore::GraphRAGQuery(
 
     for (auto &fut : bfs_futures) {
       for (const auto &[nb_id, dist] : fut.get()) {
-        all_node_ids.insert(nb_id);
+        if (seen_entry_node_ids.count(nb_id) == 0) {
+          auto [it, inserted] = expansion_depths.emplace(nb_id, dist);
+          if (!inserted && dist < it->second) {
+            it->second = dist;
+          }
+        }
       }
     }
   } else {
@@ -782,16 +814,33 @@ std::vector<Node> GraphStore::GraphRAGQuery(
     if (hop_depth >= 1) {
       for (const auto &entry_id : all_entry_node_ids) {
         for (const auto &[nb_id, dist] : KHopNeighbors(entry_id, hop_depth)) {
-          all_node_ids.insert(nb_id);
+          if (seen_entry_node_ids.count(nb_id) == 0) {
+            auto [it, inserted] = expansion_depths.emplace(nb_id, dist);
+            if (!inserted && dist < it->second) {
+              it->second = dist;
+            }
+          }
         }
       }
     }
   }
 
-  // 加载完整节点属性
+  std::vector<std::string> ordered_ids = std::move(all_entry_node_ids);
+  std::vector<std::pair<int, std::string>> expansion_ids;
+  expansion_ids.reserve(expansion_depths.size());
+  for (const auto &[node_id, depth] : expansion_depths) {
+    expansion_ids.emplace_back(depth, node_id);
+  }
+  std::sort(expansion_ids.begin(), expansion_ids.end());
+  ordered_ids.reserve(ordered_ids.size() + expansion_ids.size());
+  for (const auto &[depth, node_id] : expansion_ids) {
+    ordered_ids.push_back(node_id);
+  }
+
+  // 加载完整节点属性，保持入口优先和扩展结果的稳定顺序
   std::vector<Node> result;
-  result.reserve(all_node_ids.size());
-  for (const auto &node_id : all_node_ids) {
+  result.reserve(ordered_ids.size());
+  for (const auto &node_id : ordered_ids) {
     auto node = GetNode(node_id);
     if (node) {
       result.push_back(std::move(*node));

@@ -114,6 +114,10 @@ gs.AddEdge({"SpaceX",    "Starship", "product"});
 auto results = gs.GraphRAGQuery(query_vec, /*top_k=*/3, /*hop_depth=*/2);
 ```
 
+GraphRAG returns vector-retrieved entry nodes first in similarity order, followed by
+expanded nodes ordered by shortest hop distance and node ID. It does not truncate the
+expanded result set.
+
 Key implementation details include binary adjacency lists, thread-pool concurrent BFS, and crash-time adjacency repair via `RebuildAdjacencyList()`. GraphRAG experiments and run commands are documented in [`docs/tests/graph_function_test.md`](docs/tests/graph_function_test.md).
 
 ---
