@@ -1,12 +1,14 @@
 #pragma once
 
-#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -40,6 +42,8 @@ namespace base {
  */
 class GroupCommitManager {
 public:
+  using QueueSequence = uint64_t;
+
   /**
    * @brief 提交完成回调函数类型
    * @param success true表示提交成功，false表示失败
@@ -47,26 +51,46 @@ public:
   using CommitCallback = std::function<void(bool success)>;
 
   /**
+   * @brief 测试注入钩子（用于暂停在途批次、注入 append/fsync 失败及轮转故障）
+   */
+  struct TestHooks {
+    std::function<void(size_t batch_requests, size_t batch_bytes)> before_write;
+    std::function<void(AppendFile&, const char*, size_t)> append_fn;
+    std::function<void(AppendFile&)> sync_fn;
+    std::function<void(AppendFile&)> rotate_sync_old_fn;
+    std::function<std::unique_ptr<AppendFile>(const std::string&)> rotate_open_new_fn;
+    std::function<void(const std::string&)> rotate_fsync_dir_fn;
+  };
+
+  /**
    * @brief 提交请求结构体
    *
-   * 封装单个提交请求的所有信息，包括数据、回调和时间戳
+   * 封装单个提交请求或 WAL 轮转标记的所有信息，包括数据、回调和队列序号
    */
   struct CommitRequest {
     std::string data;                                ///< 要提交的数据
     CommitCallback callback;                         ///< 完成回调函数
     std::chrono::steady_clock::time_point timestamp; ///< 请求时间戳，用于延迟统计
+    QueueSequence sequence;                          ///< 单调递增的队列序号
+    bool isRotation {false};                         ///< 是否为 WAL 轮转标记
+    std::string nextPath;                            ///< 轮转目标文件路径
+    std::shared_ptr<std::promise<void>> rotationPromise; ///< 轮转完成通知
 
-    /**
-     * @brief 构造提交请求
-     * @param d 要提交的数据
-     * @param cb 完成回调函数
-     *
-     * 使用 move 语义避免不必要的数据拷贝
-     */
-    CommitRequest(std::string d, CommitCallback cb)
+    CommitRequest(std::string d, CommitCallback cb, QueueSequence seq)
         : data(std::move(d)),
           callback(std::move(cb)),
-          timestamp(std::chrono::steady_clock::now()) {}
+          timestamp(std::chrono::steady_clock::now()),
+          sequence(seq) {}
+
+    static CommitRequest makeRotation(std::string path,
+                                      std::shared_ptr<std::promise<void>> promise,
+                                      QueueSequence seq) {
+      CommitRequest req("", nullptr, seq);
+      req.isRotation = true;
+      req.nextPath = std::move(path);
+      req.rotationPromise = std::move(promise);
+      return req;
+    }
   };
 
   /**
@@ -121,26 +145,59 @@ public:
   bool commitSync(const std::string &data);
 
   /**
-   * @brief 强制刷新所有待提交数据
+   * @brief 强制刷新所有已接受的数据（包括在途批次）
    *
-   * 立即处理当前队列中的所有请求，不等待批量或时间阈值
-   * 通常在程序退出前调用，确保数据完整性
+   * 等价于 waitUntilDurable(captureSequence())。
+   * 仅由后台单写线程执行 I/O；若后台已失败或本次刷新失败，抛出 std::runtime_error。
+   * 在后台写线程上调用会抛出 std::logic_error。
    */
   void flush();
 
   /**
+   * @brief 捕获当前已入队的最高队列序号
+   */
+  QueueSequence captureSequence() const;
+
+  /**
+   * @brief 等待连续持久化进度覆盖指定队列序号
+   * @throws std::logic_error 在写线程上同步等待自身
+   * @throws std::runtime_error 后台写入/同步失败或管理器在达到该序号前已停止
+   */
+  void waitUntilDurable(QueueSequence sequence);
+
+  /**
+   * @brief 向 FIFO 队列投递 WAL 轮转标记（不得跨轮转标记合批）
+   *
+   * 写线程先同步旧文件，再打开 next_path 并同步父目录，完成后切换到新文件继续消费。
+   * 队列关闭或已故障时抛出 std::runtime_error；轮转执行期间 I/O 失败通过 future 报告
+   * 并停止接受后续持久化写。
+   */
+  std::future<void> enqueueRotation(const std::string& next_path);
+
+  /**
    * @brief 启动后台同步线程
    *
-   * 重复调用安全，线程已运行时直接返回。
+   * 重复调用安全，线程已运行时直接返回；返回时后台工作线程已进入等待循环。
    */
   void start();
 
   /**
    * @brief 停止后台同步线程
    *
-   * 等待后台线程完成所有工作后再退出；重复调用安全。
+   * 先关闭入口，再排空所有已接受请求并 join 后台线程；重复调用安全。
+   * 若后台写入/同步发生过失败，显式 stop() 会抛出 std::runtime_error。
    */
   void stop();
+
+  /**
+   * @brief 设置测试钩子（线程安全，供单测注入故障或暂停在途批次）
+   */
+  void setTestHooksForTest(TestHooks hooks);
+
+  /**
+   * @brief 返回后台工作线程是否已就绪
+   */
+  bool isWorkerReady() const;
 
   /**
    * @brief 性能统计信息结构体
@@ -164,62 +221,58 @@ public:
   Stats getStats() const;
 
 private:
-  /**
-   * @brief 后台同步线程主函数
-   *
-   * 使用条件变量等待提交请求，
-   * 根据双重触发条件决定何时批量处理
-   */
   void syncThreadFunc();
+  bool writeBatch(const std::vector<CommitRequest>& batch, size_t batchBytes,
+                  std::string& error_out);
+  bool executeRotation(const std::string& next_path, std::string& error_out);
+  static void fsyncParentDirectory(const std::string& filepath);
+  bool readyToFlushLocked() const;
+  bool isOnWriterThreadLocked() const;
+  static void invokeCallbackSafely(const CommitCallback& callback, bool success);
 
-  /**
-   * @brief 处理当前批次的所有请求
-   *
-   * 批量写入文件并调用 fsync()，
-   * 同一批次的所有请求会收到相同的成功/失败状态。
-   *
-   * @note 这里的相同状态来自同一次 append + fsync 调用结果，不提供底层文件写入
-   *       失败时的回滚或 batch framing。
-   */
-  void processBatch();
-
-  /**
-   * @brief 将一个批次合并为连续缓冲区后一次写入并 fsync
-   * @return true 表示写入和同步成功，false 表示 I/O 失败
-   */
-  bool writeBatch(const std::vector<CommitRequest> &batch, size_t batchBytes);
-
-  /**
-   * @brief 检查是否应该触发同步
-   * @return true表示应该同步，false表示继续等待
-   *
-   * 检查批量大小和时间间隔两个条件
-   */
-  bool shouldSync() const;
-
-  std::unique_ptr<AppendFile> file_;             ///< 文件写入器，封装系统调用
+  std::unique_ptr<AppendFile> file_;             ///< 文件写入器，仅由后台写线程访问
   const size_t batchSize_;                       ///< 批量大小阈值
   const std::chrono::milliseconds syncInterval_; ///< 后台批处理等待间隔
 
-  std::atomic<bool> running_; ///< 运行状态标志，原子操作保证线程安全
   std::thread syncThread_;    ///< 后台同步线程
   std::mutex lifecycleMutex_; ///< 保护后台线程启动/停止生命周期
 
-  // 保护共享数据的同步原语
-  mutable std::mutex mutex_;                  ///< 保护请求队列的互斥锁
-  std::condition_variable cond_;              ///< 条件变量，用于线程间通信
-  std::queue<CommitRequest> pendingRequests_; ///< 待处理请求队列
+  // 保护共享队列与同步状态（单写线程 + 多生产者）
+  mutable std::mutex mutex_;
+  std::condition_variable cond_;        ///< 唤醒后台写线程
+  std::condition_variable durableCond_; ///< 唤醒等待持久化的调用线程
+  std::condition_variable readyCond_;   ///< 通知 start() 工作线程已就绪
+  std::queue<CommitRequest> pendingRequests_;
+
+  bool accepting_;                  ///< 是否接受新写入
+  bool stopping_;                   ///< 是否请求停止
+  bool workerRunning_;              ///< 工作线程是否活跃
+  bool workerReady_;                ///< 工作线程是否已进入主循环
+  std::thread::id workerThreadId_;  ///< 当前后台写线程 ID（仅在 mutex_ 下读写）
+  bool failed_;                     ///< 是否发生过不可恢复的写入/同步失败
+  std::string lastError_;           ///< 首次失败的错误描述
+
+  QueueSequence enqueuedSeq_;         ///< 最近一次已接受请求的队列序号
+  QueueSequence durableSeq_;          ///< 连续已同步且回调完成的最高队列序号
+  QueueSequence completedSeq_;        ///< 连续已结束（成功或失败且回调完成）的最高序号
+  QueueSequence requestedDurableSeq_; ///< 同步等待者要求立即刷盘的最高序号
+
+  // 当前批次状态信息（mutex_ 保护）
+  size_t currentBatchSize_;
+  size_t pendingRotations_;
+  bool hasBatchDeadline_;
+  std::chrono::steady_clock::time_point batchDeadline_;
+
+  // 测试钩子（testHooksMutex_ 保护，调用前拷贝，不在锁内执行）
+  mutable std::mutex testHooksMutex_;
+  TestHooks testHooks_;
 
   // 性能统计数据，使用独立的锁避免影响主路径性能
-  mutable std::mutex statsMutex_;                      ///< 保护统计数据的互斥锁
-  uint64_t totalCommits_;                              ///< 总提交数统计
-  uint64_t totalBatches_;                              ///< 总批次数统计
-  uint64_t totalBytes_;                                ///< 总字节数统计
-  std::chrono::steady_clock::time_point lastSyncTime_; ///< 上次同步时间
-
-  // 当前批次状态信息
-  size_t currentBatchSize_;                              ///< 当前批次累积大小
-  std::chrono::steady_clock::time_point batchStartTime_; ///< 当前批次开始时间
+  mutable std::mutex statsMutex_;
+  uint64_t totalCommits_;
+  uint64_t totalBatches_;
+  uint64_t totalBytes_;
+  std::chrono::steady_clock::time_point lastSyncTime_;
 };
 
 } // namespace base

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -84,7 +85,8 @@ public:
    */
   explicit WriteAheadLog(const std::string &data_dir,
                          size_t buffer_size = 1024 * 1024,
-                         int64_t fsync_interval_ms = 1000);
+                         int64_t fsync_interval_ms = 1000,
+                         bool manage_append_file = true);
 
   ~WriteAheadLog();
 
@@ -123,6 +125,40 @@ public:
     kCorrupt,   ///< a complete record failed framing/checksum; records may follow
     kIoError    ///< open/read failed
   };
+
+  struct WalScanResult {
+    std::vector<LogEntry> entries;
+    ParseStatus status {ParseStatus::kOk};
+    uint64_t valid_bytes {0};
+    std::optional<uint64_t> error_offset;
+  };
+
+  /**
+   * @brief 扫描指定 WAL 文件，返回所有完整条目、解析状态、最后完整偏移和故障位置。
+   */
+  WalScanResult scanFile(const std::string &path) const;
+
+  /**
+   * @brief 验证并在必要时修复当前活动 WAL 文件的可确认末尾残片（truncate + fsync）。
+   *
+   * 仅允许修复最新活动文件中可确认的 kTruncated 尾部；对 kCorrupt / kIoError
+   * 保留原文件不变并返回 false。
+   */
+  bool repair_active_tail(std::string *error_out = nullptr);
+
+  /**
+   * @brief 严格读取 snapshot_lsn 之后的日志供恢复使用。
+   *
+   * - 封闭文件必须为 kOk；任何残缺、损坏或 I/O 错误均停止恢复并报告路径与偏移。
+   * - 最新活动文件允许修复可确认的 kTruncated 尾部（truncate + fsync 成功后继续）；
+   *   修复失败或遇到 kCorrupt / kIoError 均停止恢复并保留原文件。
+   */
+  bool read_after_snapshot_strict(uint64_t snapshot_lsn,
+                                  std::vector<LogEntry> &out_entries,
+                                  std::string *error_out = nullptr);
+
+  /// 最小测试钩子：替换 repair_active_tail 的 fsync 调用（为空时调用真实 ::fsync）。
+  void set_tail_repair_fsync_for_test(std::function<int(int)> fsync_fn);
 
   /**
    * @brief 读取指定 WAL 文件中的全部日志条目
@@ -189,6 +225,16 @@ public:
   std::string current_wal_path() const;
 
   /**
+   * @brief 返回下一次轮转将使用的 WAL 文件路径
+   */
+  std::string nextWalPath() const;
+
+  /**
+   * @brief 在 GroupCommitManager 成功轮转到 new_wal_path 后更新活动路径与编号
+   */
+  void commit_rotation(const std::string &new_wal_path);
+
+  /**
    * @brief 列出数据目录下所有 WAL 文件（按 WAL 序号升序）
    */
   std::vector<std::string> list_wal_files() const;
@@ -237,7 +283,10 @@ private:
   std::vector<uint8_t> buffer_;     // 内存缓冲区
   mutable std::mutex buffer_mutex_; // 缓冲区互斥锁
 
-  int wal_fd_ {-1}; // WAL 文件描述符（用于 write + fsync）
+  int wal_fd_ {-1}; // WAL 文件描述符（独立 WAL 模式使用）
+  bool manage_append_file_ {true}; // false 时由 GroupCommitManager 独占追加文件
+  bool active_tail_verified_ {false};
+  std::function<int(int)> tail_repair_fsync_for_test_;
 
   // 后台 fsync 线程
   std::thread fsync_thread_;
@@ -251,6 +300,7 @@ private:
   static std::string wal_filename_for_index(uint64_t index);
   static bool parse_wal_index(const std::string &filename, uint64_t &index);
   void fsync_thread_main();
+  bool repair_active_tail_locked(std::string *error_out);
   bool write_to_buffer(const LogEntry &entry);
   bool flush_buffer_to_disk();
   void reopen_wal_file_locked(const std::string &filepath);

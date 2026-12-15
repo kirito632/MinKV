@@ -11,6 +11,10 @@ namespace vector {
 
 /**
  * @brief Vector value structure for storing embeddings with metadata
+ * @deprecated Legacy standalone vector payload format superseded by raw-float
+ *             KV storage (`MinKV::vectorPut` / `vectorGet`) and
+ *             `VectorAnnIndex`/`HnswIndex`. No longer compiled into `minkv_core`;
+ *             retained only for legacy compatibility (`test_legacy_vector`).
  *
  * This structure represents a vector embedding along with its associated
  * metadata and timestamp. It provides serialization/deserialization

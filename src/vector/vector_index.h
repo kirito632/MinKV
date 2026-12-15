@@ -13,6 +13,9 @@ namespace vector {
 
 /**
  * @brief Thread-safe vector index for managing vector embeddings
+ * @deprecated Legacy in-memory vector map superseded by `MinKV` + `VectorAnnIndex`
+ *             / `HnswIndex`. No longer compiled into `minkv_core`; retained only
+ *             for legacy compatibility (`test_legacy_vector`).
  *
  * This class provides a thread-safe container for storing and retrieving
  * vector embeddings. It enforces dimension consistency across all vectors

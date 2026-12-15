@@ -11,6 +11,8 @@ namespace db {
 
 /**
  * @brief SDS (Simple Dynamic String) - 类似Redis的高性能字符串实现
+ * @deprecated 遗留实验头，生产与测试统一使用 std::string / std::string_view，
+ *             当前无消费者；保留待后续评审移除。
  *
  * 设计目标：
  * 1. 减少内存分配次数 - 预分配策略

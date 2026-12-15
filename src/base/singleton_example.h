@@ -1,3 +1,7 @@
+/**
+ * @file singleton_example.h
+ * @deprecated 遗留示例头，对应已弃用的 `singleton.h`，无生产或测试引用。
+ */
 #pragma once
 
 #include <iostream>

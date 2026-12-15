@@ -17,6 +17,7 @@
  * 若需添加其他类型组合（如<int, string>），在此文件追加实例化声明：
  *   template class ShardedCache<int, std::string>;
  */
+#define MINKV_SHARDED_CACHE_EXPLICIT_INSTANTIATION_TU
 #include "sharded_cache.h"
 
 namespace minkv {

@@ -10,6 +10,8 @@ namespace server {
 
 /**
  * @brief RESP (Redis Serialization Protocol) 解析器
+ * @note 可选/遗留协议工具（当前仓库仅提供 HTTP 服务入口，未接入 RESP TCP 服务），
+ *       不编入 minkv_core，保留并由独立测试目标 `test_resp_parser` 覆盖。
  *
  * 负责将客户端发送的字节流解析为命令参数列表。
  * 目前仅支持解析 RESP 数组（Array）格式，因为这是客户端发送命令的标准格式。

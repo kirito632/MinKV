@@ -9,7 +9,7 @@
 #include "../core/minkv.h"
 #include "../graph/graph_store.h"
 #include "../vector/vector_ops.h"
-#include "../vector/vector_value.h"
+#include "graph_http_handlers.h"
 #include "httplib.h"
 
 namespace minkv {
@@ -130,6 +130,40 @@ public:
    */
   int port() const { return port_; }
 
+  /// 仅供测试：直接分发 KV 写请求，无需绑定端口。
+  void dispatch_kv_set_for_test(const httplib::Request &req, httplib::Response &res) {
+    handle_kv_set(req, res);
+  }
+
+  /// 仅供测试：直接分发向量写请求，无需绑定端口。
+  void dispatch_vector_put_for_test(const httplib::Request &req, httplib::Response &res) {
+    handle_vector_put(req, res);
+  }
+
+  /// 仅供测试：直接分发向量读请求，无需绑定端口。
+  void dispatch_vector_get_for_test(const httplib::Request &req, httplib::Response &res) {
+    handle_vector_get(req, res);
+  }
+
+  /// 仅供测试：直接分发健康检查请求，无需绑定端口。
+  void dispatch_health_for_test(const httplib::Request &req, httplib::Response &res) {
+    handle_health_request(req, res, kHttpServerServiceName);
+  }
+
+  /// 仅供测试：直接分发图请求，无需绑定端口。
+  void dispatch_graph_add_node_for_test(const httplib::Request &req,
+                                        httplib::Response &res) {
+    handle_graph_add_node(req, res);
+  }
+  void dispatch_graph_add_edge_for_test(const httplib::Request &req,
+                                        httplib::Response &res) {
+    handle_graph_add_edge(req, res);
+  }
+  void dispatch_graph_rag_query_for_test(const httplib::Request &req,
+                                         httplib::Response &res) {
+    handle_graph_rag_query(req, res);
+  }
+
 private:
   std::shared_ptr<MinKV<std::string, std::string>>
       kv_; ///< MinKV 存储引擎，提供 KV、向量、持久化能力
@@ -197,19 +231,18 @@ private:
   // ---- 向量接口处理器 ----
 
   /**
-   * @brief POST /vector/put — 插入向量及元数据
+   * @brief POST /vector/put — 插入向量
    *
    * 请求体：
    * {
    *   "key":       "doc:001",          // 必填，向量唯一标识
-   *   "embedding": [0.1, 0.2, ...],    // 必填，浮点数组，维度须一致
-   *   "metadata":  {"title": "..."},   // 可选，任意 JSON 对象
-   *   "ttl_ms":    0                   // 可选，向量过期时间
+   *   "embedding": [0.1, 0.2, ...],    // 必填，有限浮点数组
+   *   "metadata":  "..." | {...},      // 可选兼容字段（字符串/对象/null）；原始向量存储不持久化 metadata
+   *   "ttl_ms":    0                   // 可选，向量过期时间（0 表示永不过期）
    * }
    *
-   * 响应：{"success": true, "key": "doc:001", "dimension": 1536}
-   *
-   * 应用场景：将文本/图像 embedding 写入向量索引，用于后续语义检索
+   * 响应：{"success": true, "message": "...", "key": "doc:001", "dimension": 1536}
+   * 若请求包含非空 metadata，响应附带 `"metadata_persisted": false` 明确告知未持久化。
    */
   void handle_vector_put(const httplib::Request &req, httplib::Response &res);
 
@@ -245,10 +278,11 @@ private:
    *   "success":   true,
    *   "key":       "vec1",
    *   "embedding": [0.1, 0.2, ...],
-   *   "metadata":  {"title": "..."},
-   *   "timestamp": 1712345678000,
    *   "dimension": 1536
    * }
+   *
+   * @note 底层仅存裸 float 数组，不返回 metadata 或 timestamp。
+   *       结构化属性请使用 /graph/add_node 的 properties_json 或独立 KV 键。
    */
   void handle_vector_get(const httplib::Request &req, httplib::Response &res);
 
@@ -304,22 +338,24 @@ private:
    * @brief POST /graph/rag_query — GraphRAG 混合查询
    *
    * 原理：两阶段检索：
-   *   第一阶段：用 query_embedding 做向量检索，找到 vector_top_k
-   * 个语义最近节点作为入口 第二阶段：从入口节点出发做 hop_depth 跳 BFS
-   * 图遍历，收集所有可达节点
-   * 这样可以找到语义相关节点的周边关联实体，解决纯向量检索的"孤岛问题"。
+   *   第一阶段：用 query_embedding（单向量）或 query_embeddings（批量）做向量检索，
+   *            找到 vector_top_k 个语义最近节点作为入口
+   *   第二阶段：从入口节点出发做 hop_depth 跳 BFS 图遍历，收集所有可达节点
    *
-   * [请求体]
+   * [请求体]（与 graph_http_server 共享同一解析与校验实现）
    * {
-   *   "query_embedding": [0.1, 0.2, ...],  // 必填，查询向量
-   *   "vector_top_k":    3,                // 可选，向量检索入口节点数，默认 3
-   *   "hop_depth":       2                 // 可选，BFS 跳数，默认 2
+   *   "query_embedding":  [0.1, 0.2, ...],        // 与 query_embeddings 二选一
+   *   "query_embeddings": [[0.1, ...], [0.2, ...]],
+   *   "vector_top_k":     3,                      // 可选，默认 3，须 > 0
+   *   "hop_depth":        2                       // 可选，默认 2，须 >= 0
    * }
    *
    * 响应：
    * {
-   *   "success":    true,
-   *   "node_count": 12,
+   *   "success":      true,
+   *   "node_count":   12,
+   *   "vector_top_k": 3,
+   *   "hop_depth":    2,
    *   "nodes": [
    *     {"node_id": "alice", "properties_json": "{\"age\": 30}"},
    *     ...

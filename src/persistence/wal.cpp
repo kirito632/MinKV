@@ -11,6 +11,8 @@
 #include <filesystem>
 #include <iostream>
 
+#include "../base/async_logger.h"
+
 namespace minkv {
 namespace db {
 
@@ -60,16 +62,20 @@ uint32_t LogEntry::compute_checksum_with_expiry() const {
 
 WriteAheadLog::WriteAheadLog(const std::string &data_dir,
                              size_t buffer_size,
-                             int64_t fsync_interval_ms)
+                             int64_t fsync_interval_ms,
+                             bool manage_append_file)
     : data_dir_(data_dir),
       buffer_size_(buffer_size),
-      fsync_interval_ms_(fsync_interval_ms) {
+      fsync_interval_ms_(fsync_interval_ms),
+      manage_append_file_(manage_append_file) {
   try {
     std::filesystem::create_directories(data_dir);
     snapshot_dir_ = data_dir + "/snapshots";
     std::filesystem::create_directories(snapshot_dir_);
 
-    buffer_.reserve(buffer_size_);
+    if (manage_append_file_) {
+      buffer_.reserve(buffer_size_);
+    }
 
     uint64_t max_index = 0;
     for (const auto &path : list_wal_files()) {
@@ -80,7 +86,15 @@ WriteAheadLog::WriteAheadLog(const std::string &data_dir,
     }
 
     wal_file_index_ = (max_index == 0) ? 1 : max_index;
-    reopen_wal_file_locked(data_dir_ + "/" + wal_filename_for_index(wal_file_index_));
+    const std::string active_path =
+        data_dir_ + "/" + wal_filename_for_index(wal_file_index_);
+    if (manage_append_file_) {
+      reopen_wal_file_locked(active_path);
+    } else {
+      wal_file_ = active_path;
+      wal_fd_ = -1;
+      active_tail_verified_ = false;
+    }
   } catch (...) {
     if (wal_fd_ >= 0) {
       ::close(wal_fd_);
@@ -101,6 +115,16 @@ WriteAheadLog::~WriteAheadLog() {
 
 bool WriteAheadLog::append(const LogEntry &entry) {
   std::lock_guard<std::mutex> lock(buffer_mutex_);
+  if (!manage_append_file_) {
+    return false;
+  }
+  if (!active_tail_verified_) {
+    std::string repair_error;
+    if (!repair_active_tail_locked(&repair_error)) {
+      LOG_ERROR << "[WAL] append rejected before active tail repair: " << repair_error;
+      return false;
+    }
+  }
   if (!write_to_buffer(entry)) {
     return false;
   }
@@ -161,45 +185,46 @@ bool WriteAheadLog::flush_buffer_to_disk() {
 
 bool WriteAheadLog::flush() {
   std::lock_guard<std::mutex> lock(buffer_mutex_);
+  if (!manage_append_file_) {
+    return true;
+  }
   return flush_buffer_to_disk();
 }
 
-std::vector<LogEntry> WriteAheadLog::read_file(const std::string &filepath,
-                                               ParseStatus *status) const {
-  std::vector<LogEntry> entries;
-  ParseStatus outcome = ParseStatus::kOk;
-  auto finish = [&](ParseStatus value) {
-    if (status != nullptr) {
-      *status = value;
-    }
-    return entries;
-  };
+WriteAheadLog::WalScanResult WriteAheadLog::scanFile(const std::string &filepath) const {
+  WalScanResult result;
+  result.status = ParseStatus::kOk;
+  result.valid_bytes = 0;
+  result.error_offset = std::nullopt;
 
   int fd = ::open(filepath.c_str(), O_RDONLY);
   if (fd == -1) {
-    std::cerr << "[WAL] cannot open " << filepath << ": " << std::strerror(errno)
-              << std::endl;
-    return finish(ParseStatus::kIoError);
+    LOG_ERROR << "[WAL] cannot open " << filepath << ": " << std::strerror(errno);
+    result.status = ParseStatus::kIoError;
+    result.error_offset = 0;
+    return result;
   }
 
   ::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
   ::posix_fadvise(fd, 0, 0, POSIX_FADV_WILLNEED);
 
-  off_t file_size = ::lseek(fd, 0, SEEK_END);
-  ::lseek(fd, 0, SEEK_SET);
-  if (file_size < 0) {
+  struct stat st {};
+  if (::fstat(fd, &st) != 0 || st.st_size < 0) {
     ::close(fd);
-    return finish(ParseStatus::kIoError);
-  }
-  if (file_size == 0) {
-    ::close(fd);
-    return finish(ParseStatus::kOk);
+    result.status = ParseStatus::kIoError;
+    result.error_offset = 0;
+    return result;
   }
 
-  // Read the whole file, tolerating short reads. The old code did a single
-  // ::read() and treated anything less than file_size as "no entries", which
-  // made a live WAL look empty and let cleanup_logs_up_to() delete it.
-  std::vector<uint8_t> data(static_cast<size_t>(file_size));
+  const size_t file_size = static_cast<size_t>(st.st_size);
+  if (file_size == 0) {
+    ::close(fd);
+    return result;
+  }
+
+  // 补读所有短读（short read）并处理 EINTR；若在达到 file_size 前遇到 EOF 或错误，
+  // 记为物理短读 / I/O 错误，禁止当作空文件或正常截断处理。
+  std::vector<uint8_t> data(file_size);
   size_t filled = 0;
   while (filled < data.size()) {
     const ssize_t got = ::pread(
@@ -208,50 +233,261 @@ std::vector<LogEntry> WriteAheadLog::read_file(const std::string &filepath,
       if (errno == EINTR) {
         continue;
       }
-      std::cerr << "[WAL] read failed on " << filepath << ": " << std::strerror(errno)
-                << std::endl;
+      LOG_ERROR << "[WAL] read failed on " << filepath << ": " << std::strerror(errno);
       ::close(fd);
-      return finish(ParseStatus::kIoError);
+      result.status = ParseStatus::kIoError;
+      result.valid_bytes = 0;
+      result.error_offset = filled;
+      return result;
     }
     if (got == 0) {
-      break; // the file shrank underneath us
+      LOG_ERROR << "[WAL] short read (unexpected EOF) on " << filepath << " at offset "
+                << filled << " of " << file_size;
+      ::close(fd);
+      result.status = ParseStatus::kIoError;
+      result.valid_bytes = 0;
+      result.error_offset = filled;
+      return result;
     }
     filled += static_cast<size_t>(got);
   }
   ::close(fd);
-  data.resize(filled);
 
-  size_t offset = 0;
+  constexpr size_t kMinV1BodySize =
+      1 + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(int64_t) + sizeof(uint64_t) +
+      sizeof(uint32_t); // 29 bytes
+  constexpr size_t kMinV2BodySize = kMinV1BodySize + sizeof(int64_t); // 37 bytes
+
+  uint64_t offset = 0;
   while (offset < data.size()) {
-    if (offset + sizeof(uint32_t) > data.size()) {
-      outcome = ParseStatus::kTruncated; // the last record's size prefix
-      break;
+    const uint64_t record_offset = offset;
+    const size_t remaining_from_start = data.size() - static_cast<size_t>(offset);
+
+    if (remaining_from_start < sizeof(uint32_t)) {
+      // 1..3 字节残缺长度前缀：可确认的尾部残片
+      result.status = ParseStatus::kTruncated;
+      result.valid_bytes = record_offset;
+      result.error_offset = record_offset;
+      return result;
     }
 
     uint32_t entry_size = 0;
     std::memcpy(&entry_size, data.data() + offset, sizeof(entry_size));
-    offset += sizeof(entry_size);
+    const size_t payload_offset = static_cast<size_t>(offset) + sizeof(uint32_t);
+    const size_t payload_available = data.size() - payload_offset;
 
-    if (entry_size == 0 || entry_size > data.size() - offset) {
-      outcome = ParseStatus::kTruncated; // the last record's payload
-      break;
+    if (entry_size < kMinV1BodySize) {
+      // 长度前缀小于最小合法记录（v1=29B, v2=37B）：属于长度损坏，不可视为普通截断。
+      result.status = ParseStatus::kCorrupt;
+      result.valid_bytes = record_offset;
+      result.error_offset = record_offset;
+      return result;
     }
 
-    auto entry = deserialize_entry(data.data() + offset, entry_size);
+    if (entry_size > payload_available) {
+      // 载荷不完整：进一步校验已写入的头部字段，过滤掉中段长度损坏。
+      bool plausible_tail = true;
+      if (payload_available >= 1) {
+        const uint8_t op = data[payload_offset];
+        if (op != LogEntry::PUT && op != LogEntry::DELETE &&
+            op != LogEntry::SNAPSHOT && op != LogEntry::CLEAR) {
+          plausible_tail = false;
+        }
+      }
+      if (plausible_tail && payload_available >= 1 + sizeof(uint32_t)) {
+        uint32_t key_len = 0;
+        std::memcpy(&key_len, data.data() + payload_offset + 1, sizeof(key_len));
+        if (key_len > entry_size - kMinV1BodySize) {
+          plausible_tail = false;
+        } else if (payload_available >= 1 + sizeof(uint32_t) +
+                                            static_cast<size_t>(key_len) +
+                                            sizeof(uint32_t)) {
+          uint32_t value_len = 0;
+          std::memcpy(&value_len,
+                      data.data() + payload_offset + 1 + sizeof(uint32_t) + key_len,
+                      sizeof(value_len));
+          const uint64_t v1_total =
+              static_cast<uint64_t>(kMinV1BodySize) + key_len + value_len;
+          const uint64_t v2_total =
+              static_cast<uint64_t>(kMinV2BodySize) + key_len + value_len;
+          if (entry_size != v1_total && entry_size != v2_total) {
+            plausible_tail = false;
+          }
+        }
+      }
+
+      result.status = plausible_tail ? ParseStatus::kTruncated : ParseStatus::kCorrupt;
+      result.valid_bytes = record_offset;
+      result.error_offset = record_offset;
+      return result;
+    }
+
+    auto entry = deserialize_entry(data.data() + payload_offset, entry_size);
     if (!entry) {
-      // Complete bytes but a bad checksum: this is damage, not a crash tail.
-      // Stop here and say so -- there may be usable records after it.
-      outcome = ParseStatus::kCorrupt;
-      break;
+      result.status = ParseStatus::kCorrupt;
+      result.valid_bytes = record_offset;
+      result.error_offset = record_offset;
+      return result;
     }
-    entries.push_back(std::move(*entry));
-    offset += entry_size;
+
+    result.entries.push_back(std::move(*entry));
+    offset = record_offset + sizeof(uint32_t) + entry_size;
+    result.valid_bytes = offset;
   }
 
-  if (outcome == ParseStatus::kOk && filled < static_cast<size_t>(file_size)) {
-    outcome = ParseStatus::kTruncated;
+  return result;
+}
+
+void WriteAheadLog::set_tail_repair_fsync_for_test(std::function<int(int)> fsync_fn) {
+  std::lock_guard<std::mutex> lock(buffer_mutex_);
+  tail_repair_fsync_for_test_ = std::move(fsync_fn);
+}
+
+bool WriteAheadLog::repair_active_tail_locked(std::string *error_out) {
+  auto scan = scanFile(wal_file_);
+  if (scan.status == ParseStatus::kOk) {
+    active_tail_verified_ = true;
+    return true;
   }
-  return finish(outcome);
+
+  if (scan.status == ParseStatus::kTruncated) {
+    int repair_fd = wal_fd_;
+    bool close_temp_fd = false;
+    if (repair_fd < 0) {
+      if (manage_append_file_) {
+        const std::string msg =
+            "[WAL] cannot repair truncated active file (fd closed): " + wal_file_ +
+            ", valid_bytes=" + std::to_string(scan.valid_bytes);
+        if (error_out) {
+          *error_out = msg;
+        }
+        return false;
+      }
+      repair_fd = ::open(wal_file_.c_str(), O_RDWR);
+      if (repair_fd < 0) {
+        const std::string msg =
+            "[WAL] cannot open active file for tail repair: " + wal_file_ +
+            ", error=" + std::strerror(errno);
+        if (error_out) {
+          *error_out = msg;
+        }
+        return false;
+      }
+      close_temp_fd = true;
+    }
+
+    auto cleanup_fd = [&]() {
+      if (close_temp_fd && repair_fd >= 0) {
+        ::close(repair_fd);
+        repair_fd = -1;
+      }
+    };
+
+    if (::ftruncate(repair_fd, static_cast<off_t>(scan.valid_bytes)) != 0) {
+      const int saved_errno = errno;
+      cleanup_fd();
+      const std::string msg =
+          "[WAL] ftruncate failed on " + wal_file_ +
+          ", valid_bytes=" + std::to_string(scan.valid_bytes) +
+          ", error=" + std::strerror(saved_errno);
+      if (error_out) {
+        *error_out = msg;
+      }
+      return false;
+    }
+    const int fsync_rc = tail_repair_fsync_for_test_
+                             ? tail_repair_fsync_for_test_(repair_fd)
+                             : ::fsync(repair_fd);
+    cleanup_fd();
+    if (fsync_rc != 0) {
+      const std::string msg =
+          "[WAL] fsync after tail truncate failed on " + wal_file_ +
+          ", valid_bytes=" + std::to_string(scan.valid_bytes);
+      if (error_out) {
+        *error_out = msg;
+      }
+      return false;
+    }
+    active_tail_verified_ = true;
+    return true;
+  }
+
+  const char *kind = (scan.status == ParseStatus::kCorrupt) ? "corrupt" : "io_error";
+  const std::string msg =
+      "[WAL] active file " + wal_file_ + " cannot be repaired (" + kind +
+      "), valid_bytes=" + std::to_string(scan.valid_bytes) + ", error_offset=" +
+      std::to_string(scan.error_offset.value_or(scan.valid_bytes));
+  if (error_out) {
+    *error_out = msg;
+  }
+  return false;
+}
+
+bool WriteAheadLog::repair_active_tail(std::string *error_out) {
+  std::lock_guard<std::mutex> lock(buffer_mutex_);
+  return repair_active_tail_locked(error_out);
+}
+
+bool WriteAheadLog::read_after_snapshot_strict(uint64_t snapshot_lsn,
+                                               std::vector<LogEntry> &out_entries,
+                                               std::string *error_out) {
+  out_entries.clear();
+  const auto files = list_wal_files();
+  const std::string active_path = current_wal_path();
+
+  for (size_t i = 0; i < files.size(); ++i) {
+    const std::string &path = files[i];
+    const bool is_active = (i + 1 == files.size() && path == active_path);
+    auto scan = scanFile(path);
+
+    if (scan.status == ParseStatus::kTruncated && is_active) {
+      std::string repair_err;
+      if (!repair_active_tail(&repair_err)) {
+        if (error_out) {
+          *error_out = repair_err;
+        }
+        LOG_ERROR << repair_err;
+        out_entries.clear();
+        return false;
+      }
+    } else if (scan.status != ParseStatus::kOk) {
+      const char *kind = "unknown";
+      if (scan.status == ParseStatus::kTruncated) {
+        kind = "truncated_closed_file";
+      } else if (scan.status == ParseStatus::kCorrupt) {
+        kind = "corrupt";
+      } else if (scan.status == ParseStatus::kIoError) {
+        kind = "io_error";
+      }
+      const std::string msg =
+          "[WAL] unrecoverable WAL file " + path + " (" + kind +
+          "), valid_bytes=" + std::to_string(scan.valid_bytes) + ", error_offset=" +
+          std::to_string(scan.error_offset.value_or(scan.valid_bytes));
+      if (error_out) {
+        *error_out = msg;
+      }
+      LOG_ERROR << msg;
+      out_entries.clear();
+      return false;
+    }
+
+    for (auto &entry : scan.entries) {
+      if (entry.lsn > snapshot_lsn) {
+        out_entries.push_back(std::move(entry));
+      }
+    }
+  }
+
+  return true;
+}
+
+std::vector<LogEntry> WriteAheadLog::read_file(const std::string &filepath,
+                                               ParseStatus *status) const {
+  auto scan = scanFile(filepath);
+  if (status != nullptr) {
+    *status = scan.status;
+  }
+  return std::move(scan.entries);
 }
 
 std::vector<LogEntry> WriteAheadLog::read_all() {
@@ -260,9 +496,9 @@ std::vector<LogEntry> WriteAheadLog::read_all() {
     ParseStatus status = ParseStatus::kOk;
     auto file_entries = read_file(path, &status);
     if (status == ParseStatus::kCorrupt || status == ParseStatus::kIoError) {
-      std::cerr << "[WAL] " << path << " could not be parsed completely ("
+      LOG_ERROR << "[WAL] " << path << " could not be parsed completely ("
                 << (status == ParseStatus::kCorrupt ? "corrupt record" : "io error")
-                << "); recovery may be missing the entries that follow." << std::endl;
+                << "); recovery may be missing the entries that follow.";
     }
     entries.insert(entries.end(), file_entries.begin(), file_entries.end());
   }
@@ -370,6 +606,23 @@ std::string WriteAheadLog::current_wal_path() const {
   return std::string(wal_file_);
 }
 
+std::string WriteAheadLog::nextWalPath() const {
+  std::lock_guard<std::mutex> lock(buffer_mutex_);
+  return data_dir_ + "/" + wal_filename_for_index(wal_file_index_ + 1);
+}
+
+void WriteAheadLog::commit_rotation(const std::string &new_wal_path) {
+  std::lock_guard<std::mutex> lock(buffer_mutex_);
+  uint64_t idx = 0;
+  if (parse_wal_index(std::filesystem::path(new_wal_path).filename().string(), idx)) {
+    wal_file_index_ = std::max(wal_file_index_, idx);
+  } else {
+    ++wal_file_index_;
+  }
+  wal_file_ = new_wal_path;
+  active_tail_verified_ = true;
+}
+
 std::vector<std::string> WriteAheadLog::list_wal_files() const {
   std::vector<std::pair<uint64_t, std::string>> indexed;
   if (!std::filesystem::exists(data_dir_)) {
@@ -400,28 +653,34 @@ std::vector<std::string> WriteAheadLog::list_wal_files() const {
 }
 
 void WriteAheadLog::cleanup_logs_up_to(uint64_t snapshot_lsn) {
+  const std::string active_path = current_wal_path();
   auto files = list_wal_files();
   if (files.size() <= 1) {
     return;
   }
 
   for (size_t i = 0; i + 1 < files.size(); ++i) {
-    ParseStatus status = ParseStatus::kOk;
-    auto entries = read_file(files[i], &status);
+    if (files[i] == active_path) {
+      continue;
+    }
+    auto scan = scanFile(files[i]);
 
-    // A file we could not parse completely may still hold records after the
-    // damage, so its LSN range is unknown -- deleting it would turn a
-    // recoverable problem into data loss. A crash-truncated tail is fine:
-    // nothing follows it.
-    if (status != ParseStatus::kOk && status != ParseStatus::kTruncated) {
-      std::cerr << "[WAL] keeping " << files[i] << ": it could not be parsed completely ("
-                << (status == ParseStatus::kCorrupt ? "corrupt record" : "io error")
-                << "), so its LSN range is unknown." << std::endl;
+    // 仅允许清理完整解析（kOk）的已封闭文件；封闭文件残缺、损坏或 I/O 错误均保留原文件。
+    if (scan.status != ParseStatus::kOk) {
+      const char *kind = "io error";
+      if (scan.status == ParseStatus::kTruncated) {
+        kind = "truncated closed file";
+      } else if (scan.status == ParseStatus::kCorrupt) {
+        kind = "corrupt record";
+      }
+      LOG_WARN << "[WAL] keeping " << files[i]
+               << ": it could not be parsed completely (" << kind
+               << ", valid_bytes=" << scan.valid_bytes << ").";
       continue;
     }
 
     uint64_t max_lsn = 0;
-    for (const auto &entry : entries) {
+    for (const auto &entry : scan.entries) {
       max_lsn = std::max(max_lsn, entry.lsn);
     }
     if (max_lsn <= snapshot_lsn) {
@@ -509,10 +768,15 @@ void WriteAheadLog::reopen_wal_file_locked(const std::string &filepath) {
   }
 
   wal_file_ = filepath;
+  active_tail_verified_ = false;
   wal_fd_ = ::open(wal_file_.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
   if (wal_fd_ < 0) {
     throw std::runtime_error(std::string("Failed to open WAL file: ") + wal_file_ + " (" +
                              std::strerror(errno) + ")");
+  }
+  struct stat st {};
+  if (::fstat(wal_fd_, &st) == 0 && st.st_size == 0) {
+    active_tail_verified_ = true;
   }
 }
 

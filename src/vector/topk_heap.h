@@ -8,6 +8,10 @@
 namespace minkv {
 namespace vector {
 
+/**
+ * @deprecated 遗留 Top-K 辅助头，ShardedCache 与 HnswIndex 已内置各自检索堆，
+ *             当前无生产或测试消费者；保留待后续评审移除。
+ */
 struct SearchResult {
   std::string key;
   float score;

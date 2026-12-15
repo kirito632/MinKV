@@ -8,6 +8,8 @@ namespace base {
 
 /**
  * @brief 高性能单例模板基类
+ * @deprecated 遗留工具头，生产代码（如 AsyncLogger）已直接使用局部静态 Meyer's Singleton，
+ *             当前无生产或测试消费者；保留待后续评审移除。
  *
  * 使用CRTP (Curiously Recurring Template Pattern) 实现单例模式
  * 相比传统的shared_ptr实现，这个版本：
