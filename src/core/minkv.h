@@ -1,7 +1,6 @@
 #pragma once
 
 #include <exception>
-#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -107,57 +106,41 @@ public:
    * @param fsync_interval_ms 同步间隔
    */
   void enablePersistence(const std::string &data_dir, int64_t fsync_interval_ms = 1000) {
-    if (data_dir.empty()) {
-      throw std::invalid_argument("[MinKV] data_dir must not be empty");
-    }
-    if (fsync_interval_ms < 0) {
-      throw std::invalid_argument("[MinKV] fsync_interval_ms must be >= 0");
-    }
-
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    const std::string norm_dir = normalizeDirPath(data_dir);
+    const bool already_enabled = cache_->is_persistence_enabled();
 
-    if (persistence_active_) {
-      if (norm_dir == normalized_data_dir_ && fsync_interval_ms == fsync_interval_ms_) {
-        return; // 相同配置重复启用无副作用
-      }
-      throw std::logic_error(
-          "[MinKV] Cannot change persistence configuration while active");
-    }
-
-    if (!last_bound_dir_.empty() && norm_dir != last_bound_dir_ && cache_->size() > 0) {
-      throw std::logic_error(
-          "[MinKV] Cannot switch persistence directory on a non-empty instance");
-    }
-
-    // 准备完整的新会话后再发布；任何一步失败均回滚，不留半启用状态。
+    // 统一委托 ShardedCache 校验参数、目录与运行态；相同配置重复启用直接返回，
+    // 保留现有检查点管理器及恢复会话标志。
     cache_->enable_persistence(data_dir, fsync_interval_ms);
+    if (already_enabled && checkpoint_mgr_) {
+      return;
+    }
+
     std::unique_ptr<db::SimpleCheckpointManager<K, V>> new_mgr;
     try {
       typename db::SimpleCheckpointManager<K, V>::CheckpointConfig cfg;
       cfg.data_dir = data_dir;
       new_mgr = std::make_unique<db::SimpleCheckpointManager<K, V>>(cache_.get(), cfg);
     } catch (const std::exception &e) {
-      try {
-        cache_->disable_persistence();
-      } catch (...) {
+      if (!already_enabled) {
+        try {
+          cache_->disable_persistence();
+        } catch (...) {
+        }
       }
       throw std::runtime_error(
           std::string("[MinKV] Failed to initialize CheckpointManager: ") + e.what());
     } catch (...) {
-      try {
-        cache_->disable_persistence();
-      } catch (...) {
+      if (!already_enabled) {
+        try {
+          cache_->disable_persistence();
+        } catch (...) {
+        }
       }
       throw std::runtime_error("[MinKV] Failed to initialize CheckpointManager");
     }
 
     checkpoint_mgr_ = std::move(new_mgr);
-    data_dir_ = data_dir;
-    normalized_data_dir_ = norm_dir;
-    last_bound_dir_ = norm_dir;
-    fsync_interval_ms_ = fsync_interval_ms;
-    persistence_active_ = true;
   }
 
   /**
@@ -165,7 +148,7 @@ public:
    */
   void disablePersistence() {
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    if (!persistence_active_ && !checkpoint_mgr_) {
+    if (!cache_->is_persistence_enabled() && !checkpoint_mgr_) {
       return;
     }
 
@@ -181,9 +164,6 @@ public:
     }
 
     checkpoint_mgr_.reset();
-    persistence_active_ = false;
-    data_dir_.clear();
-    normalized_data_dir_.clear();
 
     if (close_error) {
       std::rethrow_exception(close_error);
@@ -192,7 +172,7 @@ public:
 
   bool isPersistenceEnabled() const {
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    return persistence_active_;
+    return cache_->is_persistence_enabled();
   }
 
   /**
@@ -200,12 +180,16 @@ public:
    */
   void recoverFromDisk() {
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    if (!persistence_active_ || !checkpoint_mgr_) {
+    if (!cache_->is_persistence_enabled() || !checkpoint_mgr_) {
       throw std::logic_error(
           "[MinKV] recoverFromDisk: persistence is not enabled, call enablePersistence first");
     }
     if (!checkpoint_mgr_->recover_from_disk()) {
       const std::string err = checkpoint_mgr_->last_recovery_error();
+      if (checkpoint_mgr_->last_recovery_error_kind() ==
+          db::SimpleCheckpointManager<K, V>::RecoveryErrorKind::kAdmissionRejected) {
+        throw std::logic_error(err.empty() ? "[MinKV] recoverFromDisk rejected" : err);
+      }
       throw std::runtime_error(err.empty() ? "[MinKV] recoverFromDisk failed" : err);
     }
   }
@@ -215,7 +199,7 @@ public:
    */
   void createSnapshot() {
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    if (!persistence_active_ || !checkpoint_mgr_) {
+    if (!cache_->is_persistence_enabled() || !checkpoint_mgr_) {
       throw std::logic_error(
           "[MinKV] createSnapshot: persistence is not enabled, call enablePersistence first");
     }
@@ -340,18 +324,6 @@ public:
   db::CacheStats getStats() const { return cache_->getStats(); }
 
   /**
-   * @brief 获取健康状态
-   */
-  typename db::ShardedCache<K, V>::HealthStatus getHealthStatus() const {
-    return cache_->getHealthStatus();
-  }
-
-  /**
-   * @brief 执行健康检查
-   */
-  void performHealthCheck() { cache_->performHealthCheck(); }
-
-  /**
    * @brief 获取定期删除统计
    */
   base::ExpirationManager::Stats getExpirationStats() const {
@@ -359,28 +331,9 @@ public:
   }
 
 private:
-  static std::string normalizeDirPath(const std::string &dir) {
-    std::error_code ec;
-    auto canonical = std::filesystem::weakly_canonical(dir, ec);
-    if (!ec && !canonical.empty()) {
-      return canonical.lexically_normal().string();
-    }
-    std::filesystem::path p(dir);
-    std::string norm = p.lexically_normal().string();
-    while (norm.size() > 1 && norm.back() == '/') {
-      norm.pop_back();
-    }
-    return norm;
-  }
-
   mutable std::mutex lifecycle_mutex_;
   std::unique_ptr<db::ShardedCache<K, V>> cache_;
   std::unique_ptr<db::SimpleCheckpointManager<K, V>> checkpoint_mgr_;
-  std::string data_dir_;
-  std::string normalized_data_dir_;
-  std::string last_bound_dir_;
-  int64_t fsync_interval_ms_ {1000};
-  bool persistence_active_ {false};
 };
 
 // 类型别名，方便使用

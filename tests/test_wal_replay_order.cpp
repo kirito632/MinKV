@@ -158,7 +158,7 @@ void case_truncated_tail_repair_and_continue() {
 
     // 扫描应准确报告最后完整偏移与截断位置
     {
-      minkv::db::WriteAheadLog scanner(dir, 1024 * 1024, 0);
+      minkv::db::WriteAheadLog scanner(dir);
       auto scan = scanner.scanFile(wal_path);
       CHECK(scan.status == minkv::db::WriteAheadLog::ParseStatus::kTruncated);
       CHECK(scan.entries.size() == 1);
@@ -181,7 +181,7 @@ void case_truncated_tail_repair_and_continue() {
 
     // 第二次重启后，原键 A 与新键 NEW 均应可见，且 WAL 文件完全干净
     {
-      minkv::db::WriteAheadLog scanner(dir, 1024 * 1024, 0);
+      minkv::db::WriteAheadLog scanner(dir);
       auto scan = scanner.scanFile(wal_path);
       CHECK(scan.status == minkv::db::WriteAheadLog::ParseStatus::kOk);
       CHECK(scan.entries.size() == 2);
@@ -256,7 +256,8 @@ void case_tail_repair_fsync_failure_blocks_append() {
     CHECK(out.good());
   }
 
-  // 1. 恢复阶段尾部修复 fsync 失败：恢复必须失败，且不允许继续写入
+  // 1. 恢复阶段尾部修复 fsync 失败：恢复必须失败，保留完整前缀，禁止续写，
+  //    同一实例与重开实例在持续注入失败时即便重扫 kOk 仍必须拒绝，解除注入后重试成功。
   {
     Cache cache(16, 1);
     cache.enable_persistence(dir, 10);
@@ -270,26 +271,194 @@ void case_tail_repair_fsync_failure_blocks_append() {
     CHECK(err.find("wal_1.log") != std::string::npos);
     CHECK(err.find("valid_bytes=" + std::to_string(rec_a.size())) != std::string::npos);
 
+    // 截断后完整前缀必须逐字节保留
+    {
+      std::ifstream in(wal_path, std::ios::binary);
+      std::string content((std::istreambuf_iterator<char>(in)),
+                          std::istreambuf_iterator<char>());
+      CHECK(content == rec_a);
+    }
+
+    auto assert_write_blocked = [](Cache &c) {
+      bool threw = false;
+      try {
+        c.put("blocked", "v");
+      } catch (const std::logic_error &) {
+        threw = true;
+      }
+      CHECK(threw);
+    };
+    assert_write_blocked(cache);
+
+    // 同一实例重扫此时已为 kOk，但持续注入同步失败时仍必须拒绝恢复和续写
+    CHECK(!mgr.recover_from_disk());
+    assert_write_blocked(cache);
+    cache.disable_persistence();
+  }
+
+  // 跨实例重开且继续注入同步失败：即使文件已为 kOk 仍不可放行
+  {
+    Cache cache(16, 1);
+    cache.enable_persistence(dir, 10);
+    cache.set_wal_tail_repair_fsync_for_test([](int) { return -1; });
+    Manager::CheckpointConfig cfg;
+    cfg.data_dir = dir;
+    cfg.auto_cleanup = false;
+    Manager mgr(&cache, cfg);
+    CHECK(!mgr.recover_from_disk());
+
     bool threw = false;
     try {
-      cache.put("blocked", "v");
+      cache.put("blocked2", "v");
     } catch (const std::logic_error &) {
       threw = true;
     }
     CHECK(threw);
+
+    // 撤销失败注入，改用计数真实 fsync -> 恢复成功，仅同步 1 次
+    int sync_calls = 0;
+    cache.set_wal_tail_repair_fsync_for_test([&](int fd) {
+      ++sync_calls;
+      return ::fsync(fd);
+    });
+    CHECK(mgr.recover_from_disk());
+    CHECK(sync_calls == 1);
+    CHECK(cache.get("A").value() == "va");
+    cache.put("B", "vb");
+    cache.disable_persistence();
   }
 
-  // 2. 独立 WriteAheadLog 在修复未同步成功前也拒绝 append
+  // 重开确认 A 与 B 均持久化
   {
-    std::ofstream out(wal_path, std::ios::binary | std::ios::trunc);
-    const std::string bytes = rec_a + std::string(2, '\x2a');
-    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    CHECK(out.good());
+    Cache cache(16, 1);
+    cache.enable_persistence(dir, 10);
+    recover(dir, cache);
+    CHECK(cache.get("A").value() == "va");
+    CHECK(cache.get("B").value() == "vb");
+    cache.disable_persistence();
+  }
+
+  // 2. 仅含残片截断至 0 字节的跨实例重试：0 字节 WAL 不得绕过恢复与 fsync
+  {
+    const std::string zero_dir = fresh_dir("repair_truncate_to_zero");
+    const std::string zero_wal = zero_dir + "/wal_1.log";
+    {
+      std::ofstream out(zero_wal, std::ios::binary | std::ios::trunc);
+      out.write("\x1a\x2b", 2);
+      CHECK(out.good());
+    }
+    {
+      Cache cache(16, 1);
+      cache.enable_persistence(zero_dir, 10);
+      cache.set_wal_tail_repair_fsync_for_test([](int) { return -1; });
+      Manager::CheckpointConfig cfg;
+      cfg.data_dir = zero_dir;
+      cfg.auto_cleanup = false;
+      Manager mgr(&cache, cfg);
+      CHECK(!mgr.recover_from_disk());
+      CHECK(std::filesystem::file_size(zero_wal) == 0);
+      cache.disable_persistence();
+    }
+    // 跨实例重开 0 字节 WAL：在启用前注入 fsync 失败时，enable_persistence 必须拒绝放行；
+    // 撤销失败注入后，启用时完成 1 次真实 fsync 并允许后续写入。
+    {
+      Cache cache(16, 1);
+      cache.set_wal_tail_repair_fsync_for_test([](int) { return -1; });
+      bool enable_threw = false;
+      try {
+        cache.enable_persistence(zero_dir, 10);
+      } catch (const std::runtime_error &) {
+        enable_threw = true;
+      }
+      CHECK(enable_threw);
+      CHECK(!cache.is_persistence_enabled());
+
+      int sync_calls = 0;
+      cache.set_wal_tail_repair_fsync_for_test([&](int fd) {
+        ++sync_calls;
+        return ::fsync(fd);
+      });
+      cache.enable_persistence(zero_dir, 10);
+      CHECK(sync_calls == 1);
+      cache.put("B", "vb");
+      cache.disable_persistence();
+    }
+    {
+      Cache cache(16, 1);
+      cache.enable_persistence(zero_dir, 10);
+      recover(zero_dir, cache);
+      CHECK(cache.get("B").value() == "vb");
+      cache.disable_persistence();
+    }
+  }
+
+  // 3. 空目录与纯快照目录（无 WAL 文件）：严格读取跳过 WAL 同步且不创建占位 WAL
+  {
+    const std::string empty_dir = fresh_dir("strict_no_wal");
+    minkv::db::WriteAheadLog scanner(empty_dir);
+    int sync_calls = 0;
+    scanner.set_tail_repair_fsync_for_test([&](int fd) {
+      ++sync_calls;
+      return ::fsync(fd);
+    });
+    std::vector<LogEntry> entries;
+    std::string err;
+    CHECK(scanner.read_after_snapshot_strict(0, entries, &err));
+    CHECK(entries.empty());
+    CHECK(sync_calls == 0);
+    CHECK(scanner.list_wal_files().empty());
+  }
+
+  // 4. 只读扫描不存在路径不创建目录/文件；直接 enable_persistence 创建多级目录并落盘；
+  //    兼容历史 LogEntry::SNAPSHOT (opcode 3) 解析。
+  {
+    const std::string missing_dir = fresh_dir("nonexistent_probe") + "/nested/deep";
+    CHECK(!std::filesystem::exists(missing_dir));
+    minkv::db::WriteAheadLog scanner(missing_dir);
+    CHECK(scanner.list_wal_files().empty());
+    CHECK(!std::filesystem::exists(missing_dir));
+
+    // 直接使用 ShardedCache::enable_persistence 启用不存在的多级目录（不构造 CheckpointManager）
+    Cache direct_cache(16, 1);
+    direct_cache.enable_persistence(missing_dir, 10);
+    direct_cache.put("direct_k", "direct_v");
+    direct_cache.disable_persistence();
+    CHECK(std::filesystem::is_directory(missing_dir));
+
+    minkv::db::WriteAheadLog verify_scanner(missing_dir);
+    const auto files = verify_scanner.list_wal_files();
+    CHECK(files.size() == 1);
+    auto scan = verify_scanner.scanFile(files[0]);
+    CHECK(scan.status == minkv::db::WriteAheadLog::ParseStatus::kOk);
+    CHECK(scan.entries.size() == 1);
+    CHECK(scan.entries[0].key == "direct_k" && scan.entries[0].value == "direct_v");
   }
   {
-    minkv::db::WriteAheadLog wal(dir, 1024 * 1024, 0);
-    wal.set_tail_repair_fsync_for_test([](int) { return -1; });
-    CHECK(!wal.append(entry(LogEntry::PUT, "X", "vx", 2)));
+    const std::string snap_op_dir = fresh_dir("legacy_snapshot_op");
+    std::filesystem::create_directories(snap_op_dir);
+    const std::string snap_wal = snap_op_dir + "/wal_1.log";
+    const std::string snap_rec =
+        minkv::db::WriteAheadLog::serialize_entry(entry(LogEntry::SNAPSHOT, "", "", 1));
+    const std::string put_rec =
+        minkv::db::WriteAheadLog::serialize_entry(entry(LogEntry::PUT, "k", "v", 2));
+    {
+      std::ofstream out(snap_wal, std::ios::binary | std::ios::trunc);
+      out.write(snap_rec.data(), static_cast<std::streamsize>(snap_rec.size()));
+      out.write(put_rec.data(), static_cast<std::streamsize>(put_rec.size()));
+      CHECK(out.good());
+    }
+    minkv::db::WriteAheadLog scanner(snap_op_dir);
+    auto scan = scanner.scanFile(snap_wal);
+    CHECK(scan.status == minkv::db::WriteAheadLog::ParseStatus::kOk);
+    CHECK(scan.entries.size() == 2);
+    CHECK(scan.entries[0].op == LogEntry::SNAPSHOT);
+
+    std::vector<LogEntry> strict_entries;
+    std::string err;
+    CHECK(scanner.read_after_snapshot_strict(0, strict_entries, &err));
+    CHECK(strict_entries.size() == 2);
+    CHECK(strict_entries[0].op == LogEntry::SNAPSHOT);
+    CHECK(strict_entries[1].op == LogEntry::PUT && strict_entries[1].key == "k");
   }
 
   std::printf("case tail-repair-fsync-fail     ok\n");

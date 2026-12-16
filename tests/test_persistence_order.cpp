@@ -111,8 +111,16 @@ void paired_trial(int id) {
     go.store(true, std::memory_order_release);
     putter.join();
     remover.join();
-    CHECK(!cache.persistence_degraded());
+    CHECK(cache.current_lsn() >= 2);
     memory_state = cache.export_all_data();
+  }
+  // 校验 WAL 记录严格按 LSN 单调且恢复后与内存一致
+  {
+    minkv::db::WriteAheadLog wal(dir);
+    std::vector<minkv::db::LogEntry> entries;
+    CHECK(wal.read_after_snapshot_strict(0, entries));
+    CHECK(entries.size() == 2);
+    CHECK(entries[0].lsn != entries[1].lsn);
   }
   compare(dir, memory_state, "paired", id);
 }
@@ -141,7 +149,7 @@ size_t count_snapshots(const std::string &dir) {
 }
 
 std::vector<std::string> list_wal_paths(const std::string &dir) {
-  minkv::db::WriteAheadLog reader(dir, 1024 * 1024, 0, /*manage_append_file=*/false);
+  minkv::db::WriteAheadLog reader(dir);
   return reader.list_wal_files();
 }
 
@@ -213,7 +221,7 @@ void case_t11_two_barrier_pause_export_and_new_file_sync() {
 
     // 检查 wal_1.log 最大 LSN <= L，且新记录只进入 wal_2.log
     {
-      minkv::db::WriteAheadLog scanner(dir, 1024 * 1024, 0, false);
+      minkv::db::WriteAheadLog scanner(dir);
       auto scan1 = scanner.scanFile(dir + "/wal_1.log");
       CHECK(scan1.status == minkv::db::WriteAheadLog::ParseStatus::kOk);
       uint64_t max_lsn_1 = 0;
@@ -248,7 +256,7 @@ void case_t11_two_barrier_pause_export_and_new_file_sync() {
 
     // 验证 wal_2.log 只含 > L 的记录
     {
-      minkv::db::WriteAheadLog scanner(dir, 1024 * 1024, 0, false);
+      minkv::db::WriteAheadLog scanner(dir);
       auto scan2 = scanner.scanFile(dir + "/wal_2.log");
       CHECK(scan2.status == minkv::db::WriteAheadLog::ParseStatus::kOk);
       CHECK(scan2.entries.size() == 3);
@@ -463,8 +471,14 @@ int main() {
         for (std::thread &thread : threads) {
           thread.join();
         }
-        CHECK(!cache.persistence_degraded());
+        CHECK(cache.current_lsn() > 0);
         memory_state = cache.export_all_data();
+      }
+      {
+        minkv::db::WriteAheadLog wal(dir);
+        std::vector<minkv::db::LogEntry> entries;
+        CHECK(wal.read_after_snapshot_strict(0, entries));
+        CHECK(!entries.empty());
       }
       compare(dir, memory_state, phase.name, round);
       std::printf("phase %-9s round %d: %zu live keys agree\n",

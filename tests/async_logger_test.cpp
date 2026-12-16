@@ -64,7 +64,7 @@ void test_disabled_memory_and_unified_error_sink() {
   // 触发真实持久化错误路径（读取不存在的 WAL 文件），确认核心错误经由统一通道输出。
   {
     minkv_test::ScopedTempDir tmp("async_logger_unified_err");
-    minkv::db::WriteAheadLog wal(tmp.path(), 1000, false);
+    minkv::db::WriteAheadLog wal(tmp.path());
     auto scan = wal.scanFile(tmp.child("nonexistent_wal.log"));
     assert(scan.status == minkv::db::WriteAheadLog::ParseStatus::kIoError);
   }

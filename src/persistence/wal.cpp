@@ -33,12 +33,6 @@ bool WriteAheadLog::parse_wal_index(const std::string &filename, uint64_t &index
   }
 }
 
-int64_t WriteAheadLog::current_time_ms() {
-  auto now = std::chrono::high_resolution_clock::now();
-  auto duration = now.time_since_epoch();
-  return std::chrono::duration_cast<std::chrono::milliseconds>(duration).count();
-}
-
 uint32_t LogEntry::compute_checksum() const {
   // 简单的校验和：按 key 后接 value 的字节顺序计算 hash
   uint32_t checksum = 0;
@@ -60,135 +54,17 @@ uint32_t LogEntry::compute_checksum_with_expiry() const {
   return checksum;
 }
 
-WriteAheadLog::WriteAheadLog(const std::string &data_dir,
-                             size_t buffer_size,
-                             int64_t fsync_interval_ms,
-                             bool manage_append_file)
-    : data_dir_(data_dir),
-      buffer_size_(buffer_size),
-      fsync_interval_ms_(fsync_interval_ms),
-      manage_append_file_(manage_append_file) {
-  try {
-    std::filesystem::create_directories(data_dir);
-    snapshot_dir_ = data_dir + "/snapshots";
-    std::filesystem::create_directories(snapshot_dir_);
-
-    if (manage_append_file_) {
-      buffer_.reserve(buffer_size_);
-    }
-
-    uint64_t max_index = 0;
-    for (const auto &path : list_wal_files()) {
-      uint64_t idx = 0;
-      if (parse_wal_index(std::filesystem::path(path).filename().string(), idx)) {
-        max_index = std::max(max_index, idx);
-      }
-    }
-
-    wal_file_index_ = (max_index == 0) ? 1 : max_index;
-    const std::string active_path =
-        data_dir_ + "/" + wal_filename_for_index(wal_file_index_);
-    if (manage_append_file_) {
-      reopen_wal_file_locked(active_path);
-    } else {
-      wal_file_ = active_path;
-      wal_fd_ = -1;
-      active_tail_verified_ = false;
-    }
-  } catch (...) {
-    if (wal_fd_ >= 0) {
-      ::close(wal_fd_);
-      wal_fd_ = -1;
-    }
-    throw;
-  }
-}
-
-WriteAheadLog::~WriteAheadLog() {
-  stop_background_fsync();
-  flush();
-  if (wal_fd_ >= 0) {
-    ::close(wal_fd_);
-    wal_fd_ = -1;
-  }
-}
-
-bool WriteAheadLog::append(const LogEntry &entry) {
-  std::lock_guard<std::mutex> lock(buffer_mutex_);
-  if (!manage_append_file_) {
-    return false;
-  }
-  if (!active_tail_verified_) {
-    std::string repair_error;
-    if (!repair_active_tail_locked(&repair_error)) {
-      LOG_ERROR << "[WAL] append rejected before active tail repair: " << repair_error;
-      return false;
-    }
-  }
-  if (!write_to_buffer(entry)) {
-    return false;
-  }
-  // fsync_interval_ms_ == 0 表示同步刷盘模式：每次写入立即 fsync
-  if (fsync_interval_ms_ == 0) {
-    return flush_buffer_to_disk();
-  }
-  return true;
-}
-
-bool WriteAheadLog::write_to_buffer(const LogEntry &entry) {
-  auto serialized = serialize_entry(entry);
-
-  // 检查缓冲区是否满
-  if (buffer_.size() + serialized.size() > buffer_size_) {
-    // 缓冲区满，先 fsync
-    if (!flush_buffer_to_disk()) {
-      return false;
+WriteAheadLog::WriteAheadLog(const std::string &data_dir) : data_dir_(data_dir) {
+  uint64_t max_index = 0;
+  for (const auto &path : list_wal_files()) {
+    uint64_t idx = 0;
+    if (parse_wal_index(std::filesystem::path(path).filename().string(), idx)) {
+      max_index = std::max(max_index, idx);
     }
   }
 
-  // 追加到缓冲区
-  buffer_.insert(buffer_.end(), serialized.begin(), serialized.end());
-  return true;
-}
-
-bool WriteAheadLog::flush_buffer_to_disk() {
-  if (buffer_.empty()) {
-    return true;
-  }
-
-  if (wal_fd_ < 0) {
-    return false;
-  }
-
-  // 用 POSIX write 写入，处理短写（partial write）
-  const uint8_t *ptr = buffer_.data();
-  size_t remaining = buffer_.size();
-  while (remaining > 0) {
-    ssize_t written = ::write(wal_fd_, ptr, remaining);
-    if (written < 0) {
-      if (errno == EINTR)
-        continue;   // 被信号中断，重试
-      return false; // 真正的写入错误（磁盘满等）
-    }
-    ptr += written;
-    remaining -= written;
-  }
-
-  // 真正的 fsync：把 OS page cache 刷到磁盘
-  if (::fsync(wal_fd_) != 0) {
-    return false;
-  }
-
-  buffer_.clear();
-  return true;
-}
-
-bool WriteAheadLog::flush() {
-  std::lock_guard<std::mutex> lock(buffer_mutex_);
-  if (!manage_append_file_) {
-    return true;
-  }
-  return flush_buffer_to_disk();
+  wal_file_index_ = (max_index == 0) ? 1 : max_index;
+  wal_file_ = data_dir_ + "/" + wal_filename_for_index(wal_file_index_);
 }
 
 WriteAheadLog::WalScanResult WriteAheadLog::scanFile(const std::string &filepath) const {
@@ -339,53 +215,61 @@ WriteAheadLog::WalScanResult WriteAheadLog::scanFile(const std::string &filepath
 }
 
 void WriteAheadLog::set_tail_repair_fsync_for_test(std::function<int(int)> fsync_fn) {
-  std::lock_guard<std::mutex> lock(buffer_mutex_);
+  std::lock_guard<std::mutex> lock(wal_state_mutex_);
   tail_repair_fsync_for_test_ = std::move(fsync_fn);
+}
+
+bool WriteAheadLog::sync_active_file_locked(uint64_t valid_bytes,
+                                            std::string *error_out) {
+  const int sync_fd = ::open(wal_file_.c_str(), O_RDWR);
+  if (sync_fd < 0) {
+    const std::string msg =
+        "[WAL] cannot open active file for sync: " + wal_file_ +
+        ", valid_bytes=" + std::to_string(valid_bytes) +
+        ", error=" + std::strerror(errno);
+    if (error_out) {
+      *error_out = msg;
+    }
+    return false;
+  }
+
+  const int fsync_rc = tail_repair_fsync_for_test_
+                           ? tail_repair_fsync_for_test_(sync_fd)
+                           : ::fsync(sync_fd);
+  ::close(sync_fd);
+  if (fsync_rc != 0) {
+    const std::string msg =
+        "[WAL] fsync active file failed on " + wal_file_ +
+        ", valid_bytes=" + std::to_string(valid_bytes);
+    if (error_out) {
+      *error_out = msg;
+    }
+    return false;
+  }
+  return true;
 }
 
 bool WriteAheadLog::repair_active_tail_locked(std::string *error_out) {
   auto scan = scanFile(wal_file_);
   if (scan.status == ParseStatus::kOk) {
-    active_tail_verified_ = true;
-    return true;
+    return sync_active_file_locked(scan.valid_bytes, error_out);
   }
 
   if (scan.status == ParseStatus::kTruncated) {
-    int repair_fd = wal_fd_;
-    bool close_temp_fd = false;
+    const int repair_fd = ::open(wal_file_.c_str(), O_RDWR);
     if (repair_fd < 0) {
-      if (manage_append_file_) {
-        const std::string msg =
-            "[WAL] cannot repair truncated active file (fd closed): " + wal_file_ +
-            ", valid_bytes=" + std::to_string(scan.valid_bytes);
-        if (error_out) {
-          *error_out = msg;
-        }
-        return false;
+      const std::string msg =
+          "[WAL] cannot open active file for tail repair: " + wal_file_ +
+          ", error=" + std::strerror(errno);
+      if (error_out) {
+        *error_out = msg;
       }
-      repair_fd = ::open(wal_file_.c_str(), O_RDWR);
-      if (repair_fd < 0) {
-        const std::string msg =
-            "[WAL] cannot open active file for tail repair: " + wal_file_ +
-            ", error=" + std::strerror(errno);
-        if (error_out) {
-          *error_out = msg;
-        }
-        return false;
-      }
-      close_temp_fd = true;
+      return false;
     }
-
-    auto cleanup_fd = [&]() {
-      if (close_temp_fd && repair_fd >= 0) {
-        ::close(repair_fd);
-        repair_fd = -1;
-      }
-    };
 
     if (::ftruncate(repair_fd, static_cast<off_t>(scan.valid_bytes)) != 0) {
       const int saved_errno = errno;
-      cleanup_fd();
+      ::close(repair_fd);
       const std::string msg =
           "[WAL] ftruncate failed on " + wal_file_ +
           ", valid_bytes=" + std::to_string(scan.valid_bytes) +
@@ -398,7 +282,7 @@ bool WriteAheadLog::repair_active_tail_locked(std::string *error_out) {
     const int fsync_rc = tail_repair_fsync_for_test_
                              ? tail_repair_fsync_for_test_(repair_fd)
                              : ::fsync(repair_fd);
-    cleanup_fd();
+    ::close(repair_fd);
     if (fsync_rc != 0) {
       const std::string msg =
           "[WAL] fsync after tail truncate failed on " + wal_file_ +
@@ -408,7 +292,6 @@ bool WriteAheadLog::repair_active_tail_locked(std::string *error_out) {
       }
       return false;
     }
-    active_tail_verified_ = true;
     return true;
   }
 
@@ -424,7 +307,7 @@ bool WriteAheadLog::repair_active_tail_locked(std::string *error_out) {
 }
 
 bool WriteAheadLog::repair_active_tail(std::string *error_out) {
-  std::lock_guard<std::mutex> lock(buffer_mutex_);
+  std::lock_guard<std::mutex> lock(wal_state_mutex_);
   return repair_active_tail_locked(error_out);
 }
 
@@ -432,15 +315,36 @@ bool WriteAheadLog::read_after_snapshot_strict(uint64_t snapshot_lsn,
                                                std::vector<LogEntry> &out_entries,
                                                std::string *error_out) {
   out_entries.clear();
-  const auto files = list_wal_files();
+  std::vector<std::string> files;
+  if (!list_wal_files_checked(files, error_out)) {
+    if (error_out) {
+      LOG_ERROR << *error_out;
+    }
+    return false;
+  }
+  // 成功枚举且无 WAL 文件（空目录或纯快照目录）：跳过 WAL 同步，不创建占位文件。
+  if (files.empty()) {
+    return true;
+  }
+
   const std::string active_path = current_wal_path();
+  if (files.back() != active_path) {
+    const std::string msg = "[WAL] active WAL path mismatch: expected " + active_path +
+                            ", found last file " + files.back();
+    if (error_out) {
+      *error_out = msg;
+    }
+    LOG_ERROR << msg;
+    return false;
+  }
 
   for (size_t i = 0; i < files.size(); ++i) {
     const std::string &path = files[i];
-    const bool is_active = (i + 1 == files.size() && path == active_path);
+    const bool is_active = (i + 1 == files.size());
     auto scan = scanFile(path);
 
-    if (scan.status == ParseStatus::kTruncated && is_active) {
+    if (is_active &&
+        (scan.status == ParseStatus::kOk || scan.status == ParseStatus::kTruncated)) {
       std::string repair_err;
       if (!repair_active_tail(&repair_err)) {
         if (error_out) {
@@ -490,129 +394,27 @@ std::vector<LogEntry> WriteAheadLog::read_file(const std::string &filepath,
   return std::move(scan.entries);
 }
 
-std::vector<LogEntry> WriteAheadLog::read_all() {
-  std::vector<LogEntry> entries;
-  for (const auto &path : list_wal_files()) {
-    ParseStatus status = ParseStatus::kOk;
-    auto file_entries = read_file(path, &status);
-    if (status == ParseStatus::kCorrupt || status == ParseStatus::kIoError) {
-      LOG_ERROR << "[WAL] " << path << " could not be parsed completely ("
-                << (status == ParseStatus::kCorrupt ? "corrupt record" : "io error")
-                << "); recovery may be missing the entries that follow.";
-    }
-    entries.insert(entries.end(), file_entries.begin(), file_entries.end());
-  }
-  return entries;
-}
-
-std::vector<LogEntry> WriteAheadLog::read_after_snapshot(uint64_t snapshot_lsn) {
-  auto all_entries = read_all();
-
-  std::vector<LogEntry> result;
-  for (const auto &entry : all_entries) {
-    if (entry.lsn > snapshot_lsn) {
-      result.push_back(entry);
-    }
-  }
-
-  return result;
-}
-
-std::string WriteAheadLog::rotate() {
-  std::lock_guard<std::mutex> lock(buffer_mutex_);
-  if (!flush_buffer_to_disk()) {
-    throw std::runtime_error("rotate: failed to flush current WAL");
-  }
-
-  std::string old_path = wal_file_;
-  ++wal_file_index_;
-  reopen_wal_file_locked(data_dir_ + "/" + wal_filename_for_index(wal_file_index_));
-  return old_path;
-}
-
-void WriteAheadLog::start_background_fsync() {
-  std::lock_guard<std::mutex> lifecycle_lock(fsync_lifecycle_mutex_);
-
-  if (fsync_interval_ms_ == 0 || fsync_running_.load(std::memory_order_acquire)) {
-    return;
-  }
-
-  if (fsync_thread_.joinable()) {
-    fsync_thread_.join();
-  }
-
-  fsync_running_.store(true, std::memory_order_release);
-  try {
-    fsync_thread_ = std::thread([this]() { this->fsync_thread_main(); });
-  } catch (...) {
-    fsync_running_.store(false, std::memory_order_release);
-    throw;
-  }
-}
-
-void WriteAheadLog::stop_background_fsync() {
-  std::lock_guard<std::mutex> lifecycle_lock(fsync_lifecycle_mutex_);
-
-  bool was_running = fsync_running_.exchange(false, std::memory_order_acq_rel);
-  if (!was_running && !fsync_thread_.joinable()) {
-    return;
-  }
-
-  fsync_cv_.notify_all();
-
-  if (fsync_thread_.joinable()) {
-    fsync_thread_.join();
-  }
-}
-
-void WriteAheadLog::fsync_thread_main() {
-  // 防御性检查：同步刷盘模式不会启动后台线程。
-  if (fsync_interval_ms_ == 0) {
-    return;
-  }
-  while (true) {
-    std::unique_lock<std::mutex> lock(fsync_cv_mutex_);
-    fsync_cv_.wait_for(lock, std::chrono::milliseconds(fsync_interval_ms_), [this] {
-      return !fsync_running_.load(std::memory_order_relaxed);
-    });
-
-    if (!fsync_running_.load(std::memory_order_relaxed)) {
-      break;
-    }
-
-    lock.unlock();
-    flush();
-  }
-}
-
 size_t WriteAheadLog::get_log_size() const {
   size_t total_size = 0;
   for (const auto &path : list_wal_files()) {
     std::error_code ec;
     total_size += std::filesystem::file_size(path, ec);
   }
-
-  size_t buf_size = 0;
-  {
-    std::lock_guard<std::mutex> lock(buffer_mutex_);
-    buf_size = buffer_.size();
-  }
-
-  return total_size + buf_size;
+  return total_size;
 }
 
 std::string WriteAheadLog::current_wal_path() const {
-  std::lock_guard<std::mutex> lock(buffer_mutex_);
+  std::lock_guard<std::mutex> lock(wal_state_mutex_);
   return std::string(wal_file_);
 }
 
 std::string WriteAheadLog::nextWalPath() const {
-  std::lock_guard<std::mutex> lock(buffer_mutex_);
+  std::lock_guard<std::mutex> lock(wal_state_mutex_);
   return data_dir_ + "/" + wal_filename_for_index(wal_file_index_ + 1);
 }
 
 void WriteAheadLog::commit_rotation(const std::string &new_wal_path) {
-  std::lock_guard<std::mutex> lock(buffer_mutex_);
+  std::lock_guard<std::mutex> lock(wal_state_mutex_);
   uint64_t idx = 0;
   if (parse_wal_index(std::filesystem::path(new_wal_path).filename().string(), idx)) {
     wal_file_index_ = std::max(wal_file_index_, idx);
@@ -620,23 +422,55 @@ void WriteAheadLog::commit_rotation(const std::string &new_wal_path) {
     ++wal_file_index_;
   }
   wal_file_ = new_wal_path;
-  active_tail_verified_ = true;
 }
 
-std::vector<std::string> WriteAheadLog::list_wal_files() const {
-  std::vector<std::pair<uint64_t, std::string>> indexed;
-  if (!std::filesystem::exists(data_dir_)) {
-    return {};
+bool WriteAheadLog::list_wal_files_checked(std::vector<std::string> &files,
+                                           std::string *error_out) const {
+  files.clear();
+  std::error_code ec;
+  const bool exists = std::filesystem::exists(data_dir_, ec);
+  if (ec) {
+    if (error_out) {
+      *error_out = "[WAL] cannot access data_dir " + data_dir_ + ": " + ec.message();
+    }
+    return false;
+  }
+  if (!exists) {
+    return true;
+  }
+  const bool is_dir = std::filesystem::is_directory(data_dir_, ec);
+  if (ec || !is_dir) {
+    if (error_out) {
+      *error_out = "[WAL] data_dir is not a directory: " + data_dir_ +
+                   (ec ? (": " + ec.message()) : "");
+    }
+    return false;
   }
 
-  for (const auto &entry : std::filesystem::directory_iterator(data_dir_)) {
-    if (!entry.is_regular_file()) {
+  std::vector<std::pair<uint64_t, std::string>> indexed;
+  std::filesystem::directory_iterator it(data_dir_, ec);
+  if (ec) {
+    if (error_out) {
+      *error_out = "[WAL] failed to enumerate data_dir " + data_dir_ + ": " + ec.message();
+    }
+    return false;
+  }
+  for (; it != std::filesystem::directory_iterator(); it.increment(ec)) {
+    if (ec) {
+      if (error_out) {
+        *error_out =
+            "[WAL] failed while enumerating data_dir " + data_dir_ + ": " + ec.message();
+      }
+      return false;
+    }
+    std::error_code entry_ec;
+    if (!it->is_regular_file(entry_ec) || entry_ec) {
       continue;
     }
     uint64_t index = 0;
-    auto filename = entry.path().filename().string();
+    auto filename = it->path().filename().string();
     if (parse_wal_index(filename, index)) {
-      indexed.emplace_back(index, entry.path().string());
+      indexed.emplace_back(index, it->path().string());
     }
   }
 
@@ -644,11 +478,16 @@ std::vector<std::string> WriteAheadLog::list_wal_files() const {
     return lhs.first < rhs.first;
   });
 
-  std::vector<std::string> files;
   files.reserve(indexed.size());
-  for (const auto &it : indexed) {
-    files.push_back(it.second);
+  for (const auto &item : indexed) {
+    files.push_back(item.second);
   }
+  return true;
+}
+
+std::vector<std::string> WriteAheadLog::list_wal_files() const {
+  std::vector<std::string> files;
+  (void)list_wal_files_checked(files, nullptr);
   return files;
 }
 
@@ -688,25 +527,6 @@ void WriteAheadLog::cleanup_logs_up_to(uint64_t snapshot_lsn) {
       std::filesystem::remove(files[i], ec);
     }
   }
-}
-
-size_t WriteAheadLog::get_buffer_size() const {
-  std::lock_guard<std::mutex> lock(buffer_mutex_);
-  return buffer_.size();
-}
-
-void WriteAheadLog::clear_all() {
-  std::lock_guard<std::mutex> lock(buffer_mutex_);
-
-  // ftruncate 截断当前 WAL 文件，保持同一 inode，GCM 的 fd 不失效
-  if (wal_fd_ >= 0) {
-    if (::ftruncate(wal_fd_, 0) != 0) {
-      throw std::runtime_error("clear_all: ftruncate failed: " +
-                               std::string(std::strerror(errno)));
-    }
-  }
-
-  buffer_.clear();
 }
 
 std::string WriteAheadLog::serialize_entry(const LogEntry &entry) {
@@ -759,25 +579,6 @@ std::string WriteAheadLog::serialize_entry(const LogEntry &entry) {
   data.append(reinterpret_cast<const char *>(&checksum), sizeof(checksum));
 
   return data;
-}
-
-void WriteAheadLog::reopen_wal_file_locked(const std::string &filepath) {
-  if (wal_fd_ >= 0) {
-    ::close(wal_fd_);
-    wal_fd_ = -1;
-  }
-
-  wal_file_ = filepath;
-  active_tail_verified_ = false;
-  wal_fd_ = ::open(wal_file_.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
-  if (wal_fd_ < 0) {
-    throw std::runtime_error(std::string("Failed to open WAL file: ") + wal_file_ + " (" +
-                             std::strerror(errno) + ")");
-  }
-  struct stat st {};
-  if (::fstat(wal_fd_, &st) == 0 && st.st_size == 0) {
-    active_tail_verified_ = true;
-  }
 }
 
 std::optional<LogEntry> WriteAheadLog::deserialize_entry(const uint8_t *data,

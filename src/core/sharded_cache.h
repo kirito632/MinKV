@@ -208,7 +208,6 @@ public:
     /// 扁平记录数组：导出阶段只做搬移，不再构建 std::map。
     std::vector<std::pair<K, SnapshotRecord>> records;
     uint64_t snapshot_lsn {0};
-    std::string rotated_wal_path;
   };
 
   /**
@@ -341,22 +340,6 @@ public:
       size_t k,
       size_t ef = 0);
 
-  /**
-   * @brief 持久化是否已降级
-   *
-   * 目前只会由"容量淘汰的 DELETE 没能入队"触发：此时内存已经修改（条目已被
-   * 淘汰），无法回滚，缓存继续服务，但**不能再承诺重启后状态一致**——那个键
-   * 可能在恢复后复活。调用方可用它决定是否告警或触发一次 checkpoint。
-   */
-  bool persistence_degraded() const {
-    return persistence_degraded_.load(std::memory_order_acquire);
-  }
-
-  /// 触发降级的次数（便于告警/上报）。
-  uint64_t persistence_degraded_events() const {
-    return persistence_degraded_events_.load(std::memory_order_relaxed);
-  }
-
   /// Statistics of the L2 index and, when present, the cosine index.
   std::vector<vector::AnnStats> ann_stats() const;
 
@@ -420,26 +403,6 @@ public:
   size_t manualExpiration(int shard_id = -1);
 
   /**
-   * @brief 获取系统健康状态
-   */
-  struct HealthStatus {
-    bool overall_healthy;                                    ///< 整体健康状态
-    size_t healthy_shards;                                   ///< 健康分片数量
-    size_t total_shards;                                     ///< 总分片数量
-    std::vector<size_t> disabled_shards;                     ///< 被禁用的分片列表
-    std::unordered_map<size_t, int> error_counts;            ///< 各分片错误计数
-    double error_rate;                                       ///< 整体错误率
-    std::chrono::steady_clock::time_point last_health_check; ///< 上次健康检查时间
-  };
-
-  HealthStatus getHealthStatus() const;
-
-  /**
-   * @brief 手动触发健康检查
-   */
-  void performHealthCheck();
-
-  /**
    * @brief 获取下一个LSN（原子递增）
    * @return 新的LSN值
    *
@@ -481,16 +444,6 @@ public:
   }
 
   /**
-   * @brief 读取 lsn > snapshot_lsn 的 WAL 条目（供 recover_from_disk 使用）
-   */
-  std::vector<db::LogEntry> read_wal_after_lsn(uint64_t snapshot_lsn) const {
-    std::lock_guard<std::mutex> lock(persistence_mutex_);
-    if (!wal_)
-      return {};
-    return wal_->read_after_snapshot(snapshot_lsn);
-  }
-
-  /**
    * @brief 严格读取 lsn > snapshot_lsn 的 WAL 条目，并在恢复阶段修复活动文件尾部残片。
    */
   bool read_wal_after_lsn_strict(uint64_t snapshot_lsn,
@@ -504,9 +457,10 @@ public:
     return wal_->read_after_snapshot_strict(snapshot_lsn, out_entries, error_out);
   }
 
-  /// 最小测试钩子：替换当前 WAL 的尾部修复 fsync。
+  /// 最小测试钩子：替换当前及后续启用会话的 WAL 尾部修复 fsync。
   void set_wal_tail_repair_fsync_for_test(std::function<int(int)> fsync_fn) {
     std::lock_guard<std::mutex> lock(persistence_mutex_);
+    wal_tail_repair_fsync_for_test_ = fsync_fn;
     if (wal_) {
       wal_->set_tail_repair_fsync_for_test(std::move(fsync_fn));
     }
@@ -530,6 +484,71 @@ public:
     fail_next_rotation_enqueue_for_test_.store(true, std::memory_order_release);
   }
 
+  enum class RecoveryAdmissionStatus {
+    kProceed,
+    kNoOp,
+    kRejected
+  };
+
+  /// RAII guard for an active recovery session; rolls back recovering_ and
+  /// restores the prior recovery_required_ flag unless disarmed by publish.
+  class RecoveryGuard {
+  public:
+    RecoveryGuard() = default;
+    RecoveryGuard(ShardedCache *cache, bool prev_recovery_required)
+        : cache_(cache),
+          prev_recovery_required_(prev_recovery_required),
+          active_(true) {}
+    ~RecoveryGuard() {
+      if (active_ && cache_) {
+        cache_->abort_recovery(prev_recovery_required_);
+      }
+    }
+    RecoveryGuard(const RecoveryGuard &) = delete;
+    RecoveryGuard &operator=(const RecoveryGuard &) = delete;
+    RecoveryGuard(RecoveryGuard &&other) noexcept
+        : cache_(other.cache_),
+          prev_recovery_required_(other.prev_recovery_required_),
+          active_(other.active_) {
+      other.cache_ = nullptr;
+      other.active_ = false;
+    }
+    RecoveryGuard &operator=(RecoveryGuard &&other) noexcept {
+      if (this != &other) {
+        if (active_ && cache_) {
+          cache_->abort_recovery(prev_recovery_required_);
+        }
+        cache_ = other.cache_;
+        prev_recovery_required_ = other.prev_recovery_required_;
+        active_ = other.active_;
+        other.cache_ = nullptr;
+        other.active_ = false;
+      }
+      return *this;
+    }
+
+    bool active() const noexcept { return active_; }
+    void disarm() noexcept { active_ = false; }
+
+  private:
+    ShardedCache *cache_ {nullptr};
+    bool prev_recovery_required_ {false};
+    bool active_ {false};
+  };
+
+  /**
+   * @brief 检查恢复准入并在允许实际读盘恢复时创建 RAII 守卫。
+   *
+   * 锁序固定为 persistence_mutex_ -> global_consistency_lock_ (独占)。
+   */
+  RecoveryAdmissionStatus begin_recovery(RecoveryGuard &guard,
+                                         std::string *error_out = nullptr);
+
+  /**
+   * @brief 恢复失败或异常退出时由 RecoveryGuard 调用，恢复原准入状态。
+   */
+  void abort_recovery(bool prev_recovery_required);
+
   /**
    * @brief 原子发布恢复状态（由 SimpleCheckpointManager::recover_from_disk 调用）
    *
@@ -540,7 +559,8 @@ public:
   bool publish_recovered_state(
       const std::vector<std::pair<K, SnapshotRecord>> &records,
       uint64_t next_lsn,
-      std::string *error_out = nullptr);
+      std::string *error_out = nullptr,
+      RecoveryGuard *guard = nullptr);
 
   /// 仅供测试：使下一次持久化写路径的 WAL 入队返回失败。
   void fail_next_wal_enqueue_for_test() {
@@ -569,12 +589,6 @@ private:
     /// Register the removal callback (forwarded to LruCache).
     void set_on_erase(std::function<void(const K &, EraseReason)> callback) {
       cache_->set_on_erase(std::move(callback));
-    }
-
-    /// Whether the key exists and has not expired (does not promote it).
-    bool contains(const K &key) const {
-      std::lock_guard<std::mutex> lock(mutex_);
-      return cache_->contains(key);
     }
 
     /**
@@ -761,9 +775,6 @@ private:
   /// rebuild: if it moved, writes landed in the window the build cannot see,
   /// and publishing would leave a silently incomplete index.
   std::atomic<uint64_t> write_epoch_ {0};
-  /// 淘汰记录写失败时置位；见 persistence_degraded()。
-  std::atomic<bool> persistence_degraded_ {false};
-  std::atomic<uint64_t> persistence_degraded_events_ {0};
   std::atomic<bool> fail_next_wal_enqueue_for_test_ {false};
 
   template <typename MakeValue>
@@ -771,14 +782,13 @@ private:
                                       MakeValue &&make_value,
                                       bool preserve_existing_ttl,
                                       int64_t explicit_ttl_ms,
-                                      const char *wal_error_prefix);
+                                      const char *wal_error_prefix,
+                                      bool is_typed_vector = false);
 
   void note_mutation() { write_epoch_.fetch_add(1, std::memory_order_acq_rel); }
 
   void ann_on_put(const K &key, const V &value, bool typed);
   void ann_on_erase(const K &key);
-  /// 为容量淘汰补一条 DELETE，使重启不会复活它。调用时持有该分片的锁。
-  void log_eviction(const K &key);
   void ann_on_clear();
   /// 清空全部分片与向量索引；调用方需持 global_consistency_lock_，或处于恢复期。
   void clear_memory_and_index_locked();
@@ -792,9 +802,13 @@ private:
   std::shared_ptr<base::GroupCommitManager> gcm_;
   std::atomic<bool> persistence_enabled_ {false};
   std::atomic<bool> recovery_required_ {false};
+  std::atomic<bool> has_accepted_mutation_ {false};
+  std::atomic<bool> recovering_ {false};
+  bool recovered_in_session_ {false};
   std::atomic<bool> fail_next_disable_flush_for_test_ {false};
   std::atomic<bool> fail_next_rotation_enqueue_for_test_ {false};
   std::function<void()> checkpoint_before_export_hook_for_test_;
+  std::function<int(int)> wal_tail_repair_fsync_for_test_;
   std::string persistence_data_dir_;
   std::string last_persistence_dir_;
   int64_t persistence_fsync_interval_ms_ {1000};
@@ -857,11 +871,31 @@ private:
     return false;
   }
 
+  static bool has_any_wal_file(const std::string &data_dir) {
+    std::error_code ec;
+    if (!std::filesystem::exists(data_dir, ec) ||
+        !std::filesystem::is_directory(data_dir, ec)) {
+      return false;
+    }
+    for (const auto &entry : std::filesystem::directory_iterator(data_dir, ec)) {
+      if (ec) {
+        break;
+      }
+      if (!entry.is_regular_file(ec)) {
+        continue;
+      }
+      const std::string name = entry.path().filename().string();
+      if (name.size() >= 9 && name.rfind("wal_", 0) == 0 &&
+          name.substr(name.size() - 4) == ".log") {
+        return true;
+      }
+    }
+    return false;
+  }
+
   std::atomic<uint64_t> global_lsn_ {1}; ///< 全局LSN计数器，从1开始，严格单调递增
 
   std::unique_ptr<base::ExpirationManager> expiration_manager_;
-
-  std::atomic<int64_t> last_health_check_ns_ {0};
 
   size_t get_shard_index(const K &key) const;
   size_t expirationCallback(size_t shard_id, size_t sample_size);
@@ -871,10 +905,7 @@ template <typename K, typename V>
 ShardedCache<K, V>::ShardedCache(size_t capacity_per_shard,
                                  size_t shard_count,
                                  EvictionPolicy policy)
-    : eviction_policy_(policy),
-      last_health_check_ns_(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                std::chrono::steady_clock::now().time_since_epoch())
-                                .count()) {
+    : eviction_policy_(policy) {
   if (shard_count == 0) {
     throw std::invalid_argument("ShardedCache: shard_count must be > 0");
   }
@@ -928,7 +959,8 @@ std::optional<V> ShardedCache<K, V>::write_with_prepare(
     MakeValue &&make_value,
     bool preserve_existing_ttl,
     int64_t explicit_ttl_ms,
-    const char *wal_error_prefix) {
+    const char *wal_error_prefix,
+    bool is_typed_vector) {
   if (!preserve_existing_ttl) {
     ttl::validate_ttl_ms(explicit_ttl_ms);
   }
@@ -940,9 +972,10 @@ std::optional<V> ShardedCache<K, V>::write_with_prepare(
   if (persistence_active) [[unlikely]] {
     consistency_lock.lock();
     if (persistence_enabled_.load(std::memory_order_acquire) &&
-        recovery_required_.load(std::memory_order_acquire)) {
+        (recovery_required_.load(std::memory_order_acquire) ||
+         recovering_.load(std::memory_order_acquire))) {
       throw std::logic_error(
-          "[Persistence] Unrecovered history on disk; call recoverFromDisk() before writing");
+          "[Persistence] Recovery required or in progress; writes are rejected");
     }
   }
 
@@ -1012,6 +1045,7 @@ std::optional<V> ShardedCache<K, V>::write_with_prepare(
           wal_error_detail = "enqueue failed";
           return;
         }
+        has_accepted_mutation_.store(true, std::memory_order_release);
       } catch (const std::exception &e) {
         wal_failed = true;
         wal_error_detail = e.what();
@@ -1040,7 +1074,7 @@ std::optional<V> ShardedCache<K, V>::write_with_prepare(
   // around its snapshot, so it must only count mutations the snapshot can
   // already see.
   note_mutation();
-  ann_on_put(key, *committed_value, false); // shard lock already released
+  ann_on_put(key, *committed_value, is_typed_vector); // shard lock already released
   return committed_value;
 }
 
@@ -1083,9 +1117,10 @@ bool ShardedCache<K, V>::remove(const K &key) {
   if (persistence_active) [[unlikely]] {
     consistency_lock.lock();
     if (persistence_enabled_.load(std::memory_order_acquire) &&
-        recovery_required_.load(std::memory_order_acquire)) {
+        (recovery_required_.load(std::memory_order_acquire) ||
+         recovering_.load(std::memory_order_acquire))) {
       throw std::logic_error(
-          "[Persistence] Unrecovered history on disk; call recoverFromDisk() before writing");
+          "[Persistence] Recovery required or in progress; writes are rejected");
     }
   }
 
@@ -1114,6 +1149,7 @@ bool ShardedCache<K, V>::remove(const K &key) {
             wal_failed = true;
             return;
           }
+          has_accepted_mutation_.store(true, std::memory_order_release);
         } catch (...) {
           wal_failed = true;
           return;
@@ -1163,10 +1199,10 @@ void ShardedCache<K, V>::clear() {
     // 的写入，重放顺序与真实顺序一致；清完内存后即可释放锁再等待刷盘，避免
     // 等待 fsync 期间阻塞并发缓存读写。
     if (persistence_enabled_.load(std::memory_order_acquire)) {
-      if (recovery_required_.load(std::memory_order_acquire)) {
+      if (recovery_required_.load(std::memory_order_acquire) ||
+          recovering_.load(std::memory_order_acquire)) {
         throw std::logic_error(
-            "[Persistence] Unrecovered history on disk; call recoverFromDisk() before "
-            "clear");
+            "[Persistence] Recovery required or in progress; clear is rejected");
       }
       if (!gcm_) {
         throw std::runtime_error(
@@ -1182,6 +1218,7 @@ void ShardedCache<K, V>::clear() {
       if (!gcm_->commitAsync(WriteAheadLog::serialize_entry(entry))) {
         throw std::runtime_error("[WAL] clear enqueue failed");
       }
+      has_accepted_mutation_.store(true, std::memory_order_release);
       clear_seq = gcm_->captureSequence();
       gcm_to_sync = gcm_;
     }
@@ -1242,6 +1279,11 @@ void ShardedCache<K, V>::enable_persistence(const std::string &data_dir,
 
   std::lock_guard<std::mutex> lock(persistence_mutex_);
 
+  if (recovering_.load(std::memory_order_acquire)) {
+    throw std::logic_error(
+        "[Persistence] Cannot enable or switch persistence while recovery is in progress");
+  }
+
   const std::string norm_dir = normalize_persistence_dir(data_dir);
 
   if (persistence_enabled_.load(std::memory_order_acquire)) {
@@ -1258,16 +1300,28 @@ void ShardedCache<K, V>::enable_persistence(const std::string &data_dir,
         "[Persistence] Cannot switch persistence directory on a non-empty instance");
   }
 
-  // 在创建空 wal_1.log 前检查目录是否已有历史记录
+  // 在创建空 wal_1.log 前检查目录是否已有历史记录或已存在的零字节 WAL
   const bool history_present = has_persistence_history(data_dir);
+  const bool has_existing_zero_wal = !history_present && has_any_wal_file(data_dir);
 
   std::unique_ptr<WriteAheadLog> new_wal;
   std::shared_ptr<base::GroupCommitManager> new_gcm;
 
   try {
-    // 缓存会话下由 GroupCommitManager 独占追加文件，WriteAheadLog 仅负责格式、扫描与编号。
-    new_wal = std::make_unique<WriteAheadLog>(
-        data_dir, 1024 * 1024, fsync_interval_ms, /*manage_append_file=*/false);
+    // 由缓存负责创建数据目录（含多级不存在目录）；WriteAheadLog 仅负责格式、扫描与编号。
+    std::filesystem::create_directories(data_dir);
+    new_wal = std::make_unique<WriteAheadLog>(data_dir);
+    if (wal_tail_repair_fsync_for_test_) {
+      new_wal->set_tail_repair_fsync_for_test(wal_tail_repair_fsync_for_test_);
+    }
+    if (has_existing_zero_wal) {
+      // 截断至零字节后重开：在放行业务前先完成活动 WAL 同步确认。
+      std::string sync_err;
+      if (!new_wal->repair_active_tail(&sync_err)) {
+        throw std::runtime_error(
+            sync_err.empty() ? "failed to sync existing empty WAL" : sync_err);
+      }
+    }
     new_gcm = std::make_shared<base::GroupCommitManager>(
         new_wal->current_wal_path(), 4096, std::chrono::milliseconds(fsync_interval_ms));
     new_gcm->start();
@@ -1279,6 +1333,9 @@ void ShardedCache<K, V>::enable_persistence(const std::string &data_dir,
     last_persistence_dir_ = norm_dir;
     persistence_fsync_interval_ms_ = fsync_interval_ms;
     recovery_required_.store(history_present, std::memory_order_release);
+    has_accepted_mutation_.store(false, std::memory_order_release);
+    recovered_in_session_ = false;
+    recovering_.store(false, std::memory_order_release);
     persistence_enabled_.store(true, std::memory_order_release);
   } catch (const std::exception &e) {
     LOG_ERROR << "[Persistence] Failed to enable: " << e.what();
@@ -1298,6 +1355,9 @@ void ShardedCache<K, V>::enable_persistence(const std::string &data_dir,
     wal_.reset();
     persistence_data_dir_.clear();
     recovery_required_.store(false, std::memory_order_release);
+    has_accepted_mutation_.store(false, std::memory_order_release);
+    recovered_in_session_ = false;
+    recovering_.store(false, std::memory_order_release);
     persistence_enabled_.store(false, std::memory_order_release);
     throw std::runtime_error(std::string("[Persistence] Failed to enable: ") + e.what());
   }
@@ -1309,6 +1369,11 @@ void ShardedCache<K, V>::disable_persistence() {
   std::unique_ptr<WriteAheadLog> old_wal;
 
   std::lock_guard<std::mutex> lock(persistence_mutex_);
+
+  if (recovering_.load(std::memory_order_acquire)) {
+    throw std::logic_error(
+        "[Persistence] Cannot disable persistence while recovery is in progress");
+  }
 
   if (!persistence_enabled_.load(std::memory_order_acquire)) {
     return;
@@ -1322,6 +1387,9 @@ void ShardedCache<K, V>::disable_persistence() {
 
     persistence_enabled_.store(false, std::memory_order_release);
     recovery_required_.store(false, std::memory_order_release);
+    has_accepted_mutation_.store(false, std::memory_order_release);
+    recovered_in_session_ = false;
+    recovering_.store(false, std::memory_order_release);
     old_gcm = std::move(gcm_);
     old_wal = std::move(wal_);
     persistence_data_dir_.clear();
@@ -1338,19 +1406,6 @@ void ShardedCache<K, V>::disable_persistence() {
     }
     try {
       old_gcm->stop();
-    } catch (...) {
-      if (!close_error) {
-        close_error = std::current_exception();
-      }
-    }
-  }
-
-  if (old_wal) {
-    try {
-      if (!old_wal->flush() && !close_error) {
-        close_error = std::make_exception_ptr(
-            std::runtime_error("[Persistence] WAL flush failed during disable"));
-      }
     } catch (...) {
       if (!close_error) {
         close_error = std::current_exception();
@@ -1401,9 +1456,10 @@ ShardedCache<K, V>::capture_checkpoint_cut() {
     before_export_hook = checkpoint_before_export_hook_for_test_;
     std::unique_lock<std::shared_mutex> barrier1(global_consistency_lock_);
     if (persistence_enabled_.load(std::memory_order_acquire) &&
-        recovery_required_.load(std::memory_order_acquire)) {
+        (recovery_required_.load(std::memory_order_acquire) ||
+         recovering_.load(std::memory_order_acquire))) {
       throw std::logic_error(
-          "[Persistence] Unrecovered history on disk; call recoverFromDisk() before checkpoint");
+          "[Persistence] Recovery required or in progress; checkpoint is rejected");
     }
     cut.snapshot_lsn = current_lsn(); // L
 
@@ -1468,7 +1524,6 @@ ShardedCache<K, V>::capture_checkpoint_cut() {
         wal_->commit_rotation(next_wal_path);
       }
     }
-    cut.rotated_wal_path = prev_wal_path;
     gcm_ref->waitUntilDurable(high_seq);
   }
 
@@ -1476,12 +1531,71 @@ ShardedCache<K, V>::capture_checkpoint_cut() {
 }
 
 template <typename K, typename V>
+typename ShardedCache<K, V>::RecoveryAdmissionStatus
+ShardedCache<K, V>::begin_recovery(RecoveryGuard &guard, std::string *error_out) {
+  std::lock_guard<std::mutex> persistence_lock(persistence_mutex_);
+  std::unique_lock<std::shared_mutex> consistency_lock(global_consistency_lock_);
+
+  // 1. 未启用、已有恢复正在执行或已接受业务变更时拒绝。
+  if (!persistence_enabled_.load(std::memory_order_acquire)) {
+    if (error_out) {
+      *error_out = "[Recovery] Persistence is not enabled";
+    }
+    return RecoveryAdmissionStatus::kRejected;
+  }
+  if (recovering_.load(std::memory_order_acquire)) {
+    if (error_out) {
+      *error_out = "[Recovery] Recovery is already in progress";
+    }
+    return RecoveryAdmissionStatus::kRejected;
+  }
+  if (has_accepted_mutation_.load(std::memory_order_acquire)) {
+    if (error_out) {
+      *error_out =
+          "[Recovery] Cannot recover after mutations have been accepted in this session";
+    }
+    return RecoveryAdmissionStatus::kRejected;
+  }
+
+  // 2. 已恢复且没有后续变更时幂等成功，不重读盘也不重置 LSN。
+  if (recovered_in_session_) {
+    return RecoveryAdmissionStatus::kNoOp;
+  }
+
+  // 3. 无待恢复历史时，非空内存拒绝，空实例直接成功。
+  if (!recovery_required_.load(std::memory_order_acquire)) {
+    if (size() > 0) {
+      if (error_out) {
+        *error_out =
+            "[Recovery] Cannot recover from empty directory into non-empty cache";
+      }
+      return RecoveryAdmissionStatus::kRejected;
+    }
+    recovered_in_session_ = true;
+    return RecoveryAdmissionStatus::kNoOp;
+  }
+
+  // 4. 进入实际恢复并创建 RAII 守卫。
+  const bool prev_req = recovery_required_.load(std::memory_order_acquire);
+  recovering_.store(true, std::memory_order_release);
+  guard = RecoveryGuard(this, prev_req);
+  return RecoveryAdmissionStatus::kProceed;
+}
+
+template <typename K, typename V>
+void ShardedCache<K, V>::abort_recovery(bool prev_recovery_required) {
+  std::lock_guard<std::mutex> persistence_lock(persistence_mutex_);
+  std::unique_lock<std::shared_mutex> consistency_lock(global_consistency_lock_);
+  recovery_required_.store(prev_recovery_required, std::memory_order_release);
+  recovering_.store(false, std::memory_order_release);
+}
+
+template <typename K, typename V>
 bool ShardedCache<K, V>::publish_recovered_state(
     const std::vector<std::pair<K, SnapshotRecord>> &records,
     uint64_t next_lsn,
-    std::string *error_out) {
-  std::unique_lock<std::shared_mutex> consistency_lock(global_consistency_lock_);
-
+    std::string *error_out,
+    RecoveryGuard *guard) {
   const size_t shard_count = shards_.size();
   const ttl::ClockSample sample = ttl::sample_clocks();
   std::vector<std::vector<std::pair<K, std::pair<V, ttl::ExpiryInfo>>>> per_shard(
@@ -1587,7 +1701,21 @@ bool ShardedCache<K, V>::publish_recovered_state(
     }
   }
 
-  // 全部准备就绪后统一发布（仅指针交换与原子写）。
+  // 全部准备就绪后按固定锁序确认会话状态并原子发布（独占区内仅做无异常交换与状态更新）。
+  std::lock_guard<std::mutex> persistence_lock(persistence_mutex_);
+  std::unique_lock<std::shared_mutex> consistency_lock(global_consistency_lock_);
+
+  if (guard != nullptr) {
+    if (!persistence_enabled_.load(std::memory_order_acquire) ||
+        !recovering_.load(std::memory_order_acquire) ||
+        has_accepted_mutation_.load(std::memory_order_acquire)) {
+      if (error_out) {
+        *error_out = "[Recovery] Session state changed before publish";
+      }
+      return false;
+    }
+  }
+
   for (size_t i = 0; i < shard_count; ++i) {
     shards_[i]->swap_cache(std::move(staged_caches[i]));
   }
@@ -1609,7 +1737,12 @@ bool ShardedCache<K, V>::publish_recovered_state(
   }
   reset_lsn(next_lsn);
   recovery_required_.store(false, std::memory_order_release);
+  recovered_in_session_ = true;
+  recovering_.store(false, std::memory_order_release);
   note_mutation();
+  if (guard != nullptr) {
+    guard->disarm();
+  }
   return true;
 }
 
@@ -1623,18 +1756,21 @@ void ShardedCache<K, V>::cleanup_wal_up_to(uint64_t snapshot_lsn) {
 
 template <typename K, typename V>
 void ShardedCache<K, V>::vectorPut(const K &key,
-                                                     const std::vector<float> &vec,
-                                                     int64_t ttl_ms) {
+                                   const std::vector<float> &vec,
+                                   int64_t ttl_ms) {
   ttl::validate_ttl_ms(ttl_ms);
 
-  // 将向量序列化为字符串
+  // 将向量序列化为字符串并通过 write_with_prepare(is_typed_vector=true) 单次通知索引
   std::string serialized_vec = VectorOps::Serialize(vec);
-
-  // 使用基础 put 接口存储
-  put(key, serialized_vec, ttl_ms);
-
-  // 显式声明这是向量：普通 put 不再按长度猜（见 ann_on_put 的说明）
-  ann_on_put(key, serialized_vec, true);
+  (void)write_with_prepare(
+      key,
+      [&serialized_vec](const typename EnhancedLruShard::WriteProbe &) -> V {
+        return serialized_vec;
+      },
+      false,
+      ttl_ms,
+      "[WAL] vectorPut enqueue failed",
+      /*is_typed_vector=*/true);
 }
 
 template <typename K, typename V>
@@ -2109,40 +2245,6 @@ void ShardedCache<K, V>::ann_on_put(const K &key,
 }
 
 template <typename K, typename V>
-void ShardedCache<K, V>::log_eviction(const K &key) {
-  if (!persistence_enabled_.load(std::memory_order_acquire) || !gcm_) {
-    return;
-  }
-  if constexpr (std::is_same_v<K, std::string> && std::is_same_v<V, std::string>) {
-    try {
-      LogEntry entry;
-      entry.op = LogEntry::DELETE;
-      entry.key = Serializer<K>::serialize(key);
-      entry.timestamp_ms =
-          std::chrono::duration_cast<std::chrono::milliseconds>(
-              std::chrono::high_resolution_clock::now().time_since_epoch())
-              .count();
-      // 取号发生在持有分片锁期间，与该 key 的其它写互斥：之后写同一 key 的
-      // PUT 一定拿到更大的 LSN，恢复按 LSN 排序即可保证顺序。
-      entry.lsn = next_lsn();
-      if (!gcm_->commitAsync(WriteAheadLog::serialize_entry(entry))) {
-        // 条目已经从内存里删掉了，回滚不了。明确降级：继续服务，但不再承诺
-        // "重启后状态一致"。
-        persistence_degraded_.store(true, std::memory_order_release);
-        persistence_degraded_events_.fetch_add(1, std::memory_order_relaxed);
-        LOG_ERROR << "[WAL] eviction delete enqueue failed; persistence is now "
-                     "degraded (a restart may resurrect the evicted key)";
-      }
-    } catch (const std::exception &e) {
-      persistence_degraded_.store(true, std::memory_order_release);
-      persistence_degraded_events_.fetch_add(1, std::memory_order_relaxed);
-      LOG_ERROR << "[WAL] eviction delete failed; persistence is now degraded: "
-                << e.what();
-    }
-  }
-}
-
-template <typename K, typename V>
 void ShardedCache<K, V>::ann_on_erase(const K &key) {
   if (!ann_any_enabled_.load(std::memory_order_acquire)) {
     return;
@@ -2245,29 +2347,6 @@ size_t ShardedCache<K, V>::manualExpiration(int shard_id) {
   }
 
   return total_expired;
-}
-
-template <typename K, typename V>
-typename ShardedCache<K, V>::HealthStatus ShardedCache<K, V>::getHealthStatus() const {
-  HealthStatus status;
-  status.total_shards = shards_.size();
-  status.healthy_shards = status.total_shards;
-  status.overall_healthy = (status.total_shards > 0);
-  status.error_rate = 0.0;
-  status.last_health_check = std::chrono::steady_clock::time_point(
-      std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-          std::chrono::nanoseconds(
-              last_health_check_ns_.load(std::memory_order_acquire))));
-  return status;
-}
-
-template <typename K, typename V>
-void ShardedCache<K, V>::performHealthCheck() {
-  last_health_check_ns_.store(
-      std::chrono::duration_cast<std::chrono::nanoseconds>(
-          std::chrono::steady_clock::now().time_since_epoch())
-          .count(),
-      std::memory_order_release);
 }
 
 template <typename K, typename V>

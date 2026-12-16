@@ -59,11 +59,24 @@ void sleep_ms(int ms) {
   std::this_thread::sleep_for(std::chrono::milliseconds(ms));
 }
 
-size_t count_deletes(Cache &cache) {
-  // Group commit is asynchronous: wait for the queue to reach the WAL files.
-  sleep_ms(120);
+std::vector<LogEntry> scan_dir_after_lsn(const std::string &dir, uint64_t after_lsn) {
+  minkv::db::WriteAheadLog scanner(dir);
+  std::vector<LogEntry> out;
+  for (const auto &path : scanner.list_wal_files()) {
+    auto scan = scanner.scanFile(path);
+    CHECK(scan.status == minkv::db::WriteAheadLog::ParseStatus::kOk);
+    for (auto &entry : scan.entries) {
+      if (entry.lsn > after_lsn) {
+        out.push_back(std::move(entry));
+      }
+    }
+  }
+  return out;
+}
+
+size_t count_deletes_in_dir(const std::string &dir) {
   size_t deletes = 0;
-  for (const auto &entry : cache.read_wal_after_lsn(0)) {
+  for (const auto &entry : scan_dir_after_lsn(dir, 0)) {
     if (entry.op == LogEntry::DELETE) {
       ++deletes;
     }
@@ -95,7 +108,8 @@ void case_eviction_not_resurrected() {
     for (int i = 0; i < 10; ++i) {
       cache.put("n" + std::to_string(i), "value"); // evicts k0..k9
     }
-    CHECK(count_deletes(cache) == 10); // one per eviction, no more
+    cache.disable_persistence();
+    CHECK(count_deletes_in_dir(dir) == 10); // one per eviction, no more
   }
   restart_roomy(dir, [](Cache &cache) {
     for (int i = 0; i < 10; ++i) {
@@ -119,7 +133,8 @@ void case_expiry_writes_no_delete() {
     cache.put("ttl", "value", 40);
     sleep_ms(120);
     CHECK(!cache.get("ttl").has_value()); // lazy expiry removes it
-    CHECK(count_deletes(cache) == 0);     // and writes no DELETE
+    cache.disable_persistence();
+    CHECK(count_deletes_in_dir(dir) == 0); // and writes no DELETE
   }
   restart_roomy(dir, [](Cache &cache) { CHECK(!cache.get("ttl").has_value()); });
   std::printf("case expiry-writes-no-delete     ok\n");
@@ -131,7 +146,8 @@ void case_explicit_remove_writes_one_delete() {
   cache.enable_persistence(dir, 10);
   cache.put("gone", "value");
   CHECK(cache.remove("gone"));
-  CHECK(count_deletes(cache) == 1); // logged once, not twice
+  cache.disable_persistence();
+  CHECK(count_deletes_in_dir(dir) == 1); // logged once, not twice
   std::printf("case explicit-remove-once        ok\n");
 }
 
@@ -145,7 +161,8 @@ void case_evict_then_reput_keeps_new_value() {
     }
     cache.put("n0", "value");           // evicts k0
     cache.put("k0", "brand-new-value"); // k0 comes back; evicts k1
-    CHECK(count_deletes(cache) == 2);
+    cache.disable_persistence();
+    CHECK(count_deletes_in_dir(dir) == 2);
   }
   restart_roomy(dir, [](Cache &cache) {
     const auto value = cache.get("k0");
@@ -194,8 +211,8 @@ void run_cap2_eviction_and_double_recovery(const std::string &dir,
       cache.put(kC, vC);
     }
 
-    sleep_ms(80);
-    auto entries = cache.read_wal_after_lsn(0);
+    cache.disable_persistence();
+    auto entries = scan_dir_after_lsn(dir, 0);
     // Expect exact sequence: PUT A, PUT B, DELETE B, PUT C (no duplicate DELETE).
     CHECK(entries.size() == 4);
     CHECK(entries[0].op == LogEntry::PUT);
@@ -228,16 +245,15 @@ void run_cap2_eviction_and_double_recovery(const std::string &dir,
     CHECK(!b.has_value());
     CHECK(c.has_value() && *c == vC);
 
-    sleep_ms(40);
-    auto after_entries = cache.read_wal_after_lsn(0);
+    auto after_entries = scan_dir_after_lsn(dir, 0);
     CHECK(after_entries.size() == wal_count_before_restart);
     CHECK(cache.current_lsn() == max_lsn_before_restart);
 
     if (attempt == 1) {
       // First new write after recovery must receive LSN > original max LSN.
       cache.put(kD, vD);
-      sleep_ms(60);
-      auto post_write = cache.read_wal_after_lsn(max_lsn_before_restart);
+      cache.disable_persistence();
+      auto post_write = scan_dir_after_lsn(dir, max_lsn_before_restart);
       CHECK(!post_write.empty());
       for (const auto &e : post_write) {
         CHECK(e.lsn > max_lsn_before_restart);

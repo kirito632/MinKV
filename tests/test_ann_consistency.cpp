@@ -687,6 +687,137 @@ int main() {
     std::printf("%-22s concurrent enable/disable safe\n", "t14-toggle-race");
   }
 
+  // ---------------------------------------------------------------
+  // 14. T02/V3.1-V3.2: Single notification per vectorPut / put / update_in_place.
+  // ---------------------------------------------------------------
+  {
+    // V3.1: compact_ratio=0.99 prevents auto-compaction from hiding a duplicate upsert.
+    {
+      Cache cache(64, 4);
+      Cache::AnnConfig primary_cfg;
+      primary_cfg.dim = 2;
+      primary_cfg.compact_ratio = 0.99;
+      CHECK(cache.enable_ann_index(primary_cfg));
+
+      Cache::AnnConfig named_cfg;
+      named_cfg.dim = 2;
+      named_cfg.key_prefix = "emb:";
+      named_cfg.compact_ratio = 0.99;
+      CHECK(cache.enable_named_ann_index("emb", named_cfg));
+
+      cache.vectorPut("emb:k", {1.0f, 2.0f});
+      const auto stats1 = cache.ann_stats();
+      CHECK(stats1.size() == 2);
+      const auto &p1 = stats1[0];
+      const auto &n1 = stats1[1];
+      std::printf("%-22s after first vectorPut: primary=(%zu,%zu) named=(%zu,%zu)\n",
+                  "t02-single-notify", p1.live, p1.tombstones, n1.live, n1.tombstones);
+      CHECK(p1.live == 1 && p1.tombstones == 0);
+      CHECK(n1.live == 1 && n1.tombstones == 0);
+
+      // V3.2: Overwriting the same key once adds exactly one tombstone per slot.
+      cache.vectorPut("emb:k", {3.0f, 4.0f});
+      const auto stats2 = cache.ann_stats();
+      CHECK(stats2.size() == 2);
+      const auto &p2 = stats2[0];
+      const auto &n2 = stats2[1];
+      CHECK(p2.live == 1 && p2.tombstones == 1);
+      CHECK(n2.live == 1 && n2.tombstones == 1);
+    }
+
+    // V3.2: Plain put and update_in_place update only matching prefixed slot, never
+    // unprefixed primary slot; non-matching keys enter neither.
+    {
+      Cache cache(64, 4);
+      Cache::AnnConfig primary_cfg;
+      primary_cfg.dim = 2;
+      primary_cfg.compact_ratio = 0.99;
+      CHECK(cache.enable_ann_index(primary_cfg));
+
+      Cache::AnnConfig named_cfg;
+      named_cfg.dim = 2;
+      named_cfg.key_prefix = "emb:";
+      named_cfg.compact_ratio = 0.99;
+      CHECK(cache.enable_named_ann_index("emb", named_cfg));
+
+      const std::string raw1 = VectorOps::Serialize({1.0f, 2.0f});
+      const std::string raw2 = VectorOps::Serialize({3.0f, 4.0f});
+      cache.put("emb:p", raw1);
+      cache.update_in_place("emb:u", [&](const std::optional<std::string> &) {
+        return raw2;
+      });
+      cache.put("other:p", raw1);
+
+      const auto stats = cache.ann_stats();
+      CHECK(stats.size() == 2);
+      const auto &p = stats[0];
+      const auto &n = stats[1];
+      CHECK(p.live == 0 && p.tombstones == 0);
+      CHECK(n.live == 2 && n.tombstones == 0);
+      std::printf("%-22s plain put/update_in_place routing verified\n",
+                  "t02-plain-routing");
+    }
+  }
+
+  // ---------------------------------------------------------------
+  // 15. T02/V3.3: Concurrent same-key same-dim overwrite observation (no ghost guarantee).
+  // ---------------------------------------------------------------
+  {
+    constexpr size_t kDim = 4;
+    Cache cache(256, 4);
+    Cache::AnnConfig cfg;
+    cfg.dim = kDim;
+    CHECK(cache.enable_ann_index(cfg));
+
+    // Populate background vectors far from both endpoints so candidate recall is observable.
+    for (int i = 0; i < 64; ++i) {
+      cache.vectorPut("bg:" + std::to_string(i),
+                      {50.0f + static_cast<float>(i), 50.0f, 50.0f, 50.0f});
+    }
+
+    const std::vector<float> v_old {0.0f, 0.0f, 0.0f, 0.0f};
+    const std::vector<float> v_new {100.0f, 100.0f, 100.0f, 100.0f};
+    size_t recall_hits = 0;
+    size_t recall_misses = 0;
+    constexpr int kRounds = 40;
+
+    for (int r = 0; r < kRounds; ++r) {
+      std::atomic<bool> go {false};
+      std::thread t1([&]() {
+        while (!go.load(std::memory_order_acquire)) {
+        }
+        cache.vectorPut("hot:key", v_old);
+      });
+      std::thread t2([&]() {
+        while (!go.load(std::memory_order_acquire)) {
+        }
+        cache.vectorPut("hot:key", v_new);
+      });
+      go.store(true, std::memory_order_release);
+      t1.join();
+      t2.join();
+
+      const auto live_vec = cache.vectorGet("hot:key");
+      CHECK(live_vec.size() == kDim);
+      const auto exact = cache.vectorSearchScored(live_vec, 1, 64, true);
+      const auto ann = cache.vectorSearchScored(live_vec, 1, 64, false);
+      CHECK(!exact.empty() && exact.front().first == "hot:key");
+      if (!ann.empty() && ann.front().first == "hot:key") {
+        ++recall_hits;
+      } else {
+        ++recall_misses;
+      }
+    }
+
+    // Delete and verify zero ghost nodes.
+    CHECK(cache.remove("hot:key"));
+    assert_no_ghost(cache, v_old, 5);
+    assert_no_ghost(cache, v_new, 5);
+    std::printf("%-22s concurrent overwrite recall=%zu/%d (stale-publish misses=%zu; "
+                "not guaranteed by dedup)\n",
+                "t02-overwrite-obs", recall_hits, kRounds, recall_misses);
+  }
+
   std::printf("=== all consistency tests passed ===\n");
   return 0;
 }

@@ -97,7 +97,14 @@ void case_covered_file_is_deleted() {
 
   WriteAheadLog wal(dir);
   // Parsing itself must still work before we touch cleanup.
-  const auto entries = wal.read_after_snapshot(0);
+  std::vector<LogEntry> entries;
+  for (const auto &path : wal.list_wal_files()) {
+    auto scan = wal.scanFile(path);
+    CHECK(scan.status == WriteAheadLog::ParseStatus::kOk);
+    for (auto &e : scan.entries) {
+      entries.push_back(std::move(e));
+    }
+  }
   CHECK(entries.size() == 3);
   CHECK(entries.front().lsn == 10);
   CHECK(entries.back().lsn == 30);

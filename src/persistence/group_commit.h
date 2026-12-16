@@ -70,17 +70,13 @@ public:
   struct CommitRequest {
     std::string data;                                ///< 要提交的数据
     CommitCallback callback;                         ///< 完成回调函数
-    std::chrono::steady_clock::time_point timestamp; ///< 请求时间戳，用于延迟统计
     QueueSequence sequence;                          ///< 单调递增的队列序号
     bool isRotation {false};                         ///< 是否为 WAL 轮转标记
     std::string nextPath;                            ///< 轮转目标文件路径
     std::shared_ptr<std::promise<void>> rotationPromise; ///< 轮转完成通知
 
     CommitRequest(std::string d, CommitCallback cb, QueueSequence seq)
-        : data(std::move(d)),
-          callback(std::move(cb)),
-          timestamp(std::chrono::steady_clock::now()),
-          sequence(seq) {}
+        : data(std::move(d)), callback(std::move(cb)), sequence(seq) {}
 
     static CommitRequest makeRotation(std::string path,
                                       std::shared_ptr<std::promise<void>> promise,
@@ -205,11 +201,10 @@ public:
    * 提供详细的性能指标，用于监控和调优
    */
   struct Stats {
-    uint64_t totalCommits;                ///< 总提交请求数
-    uint64_t totalBatches;                ///< 总批次数
-    uint64_t totalBytes;                  ///< 总字节数
-    double avgBatchSize;                  ///< 平均批次大小
-    std::chrono::milliseconds avgLatency; ///< 平均延迟
+    uint64_t totalCommits; ///< 总提交请求数
+    uint64_t totalBatches; ///< 总批次数
+    uint64_t totalBytes;   ///< 总字节数
+    double avgBatchSize;   ///< 平均批次大小
   };
 
   /**
@@ -272,7 +267,6 @@ private:
   uint64_t totalCommits_;
   uint64_t totalBatches_;
   uint64_t totalBytes_;
-  std::chrono::steady_clock::time_point lastSyncTime_;
 };
 
 } // namespace base

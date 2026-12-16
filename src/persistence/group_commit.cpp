@@ -37,7 +37,6 @@ GroupCommitManager::GroupCommitManager(const std::string& filename, size_t batch
       totalBytes_(0) {
   try {
     file_ = std::make_unique<AppendFile>(filename);
-    lastSyncTime_ = std::chrono::steady_clock::now();
   } catch (const std::exception& e) {
     throw std::runtime_error("Failed to create GroupCommitManager: " +
                              std::string(e.what()));
@@ -122,9 +121,10 @@ bool GroupCommitManager::commitAsync(std::string data, CommitCallback callback) 
       const size_t data_size = data.size();
       const bool was_empty = pendingRequests_.empty();
       const size_t prev_batch_size = currentBatchSize_;
-      const QueueSequence seq = ++enqueuedSeq_;
+      const QueueSequence seq = enqueuedSeq_ + 1;
 
       pendingRequests_.emplace(std::move(data), std::move(callback), seq);
+      enqueuedSeq_ = seq;
       currentBatchSize_ += data_size;
 
       if (was_empty) {
@@ -160,9 +160,10 @@ bool GroupCommitManager::commitSync(const std::string& data) {
 
   const size_t data_size = data.size();
   const bool was_empty = pendingRequests_.empty();
-  const QueueSequence seq = ++enqueuedSeq_;
+  const QueueSequence seq = enqueuedSeq_ + 1;
 
   pendingRequests_.emplace(data, nullptr, seq);
+  enqueuedSeq_ = seq;
   currentBatchSize_ += data_size;
 
   if (was_empty) {
@@ -239,8 +240,9 @@ std::future<void> GroupCommitManager::enqueueRotation(const std::string& next_pa
 
   auto promise = std::make_shared<std::promise<void>>();
   auto fut = promise->get_future();
-  const QueueSequence seq = ++enqueuedSeq_;
+  const QueueSequence seq = enqueuedSeq_ + 1;
   pendingRequests_.push(CommitRequest::makeRotation(next_path, std::move(promise), seq));
+  enqueuedSeq_ = seq;
   ++pendingRotations_;
   if (seq > requestedDurableSeq_) {
     requestedDurableSeq_ = seq;
@@ -565,7 +567,6 @@ void GroupCommitManager::syncThreadFunc() {
       totalCommits_ += batch.size();
       totalBatches_++;
       totalBytes_ += batchBytes;
-      lastSyncTime_ = std::chrono::steady_clock::now();
     }
 
     if (!success) {
@@ -619,7 +620,6 @@ GroupCommitManager::Stats GroupCommitManager::getStats() const {
     stats.avgBatchSize = 0.0;
   }
 
-  stats.avgLatency = syncInterval_;
   return stats;
 }
 

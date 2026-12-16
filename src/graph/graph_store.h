@@ -354,6 +354,12 @@ private:
   std::vector<std::pair<std::string, float>> SearchSimilarNodesExact(
       const std::vector<float> &query_embedding, int top_k) const;
 
+  void UpsertNode(const Node &node);
+
+  std::vector<Node> ExpandAndRankCandidates(const std::vector<std::string> &entry_ids,
+                                            int hop_depth,
+                                            bool use_parallel) const;
+
   /**
    * 边计数器 Key：ec:{src}:{dst}
    *
@@ -367,9 +373,6 @@ private:
   /** 从 KV 读取邻接表并反序列化；Key 不存在时返回空列表 */
   std::vector<std::string> LoadAdjList(const std::string &kv_key) const;
 
-  /** 将邻接表序列化后写入 KV */
-  void SaveAdjList(const std::string &kv_key, const std::vector<std::string> &list);
-
   /** 向邻接表追加一个 id（自动去重） */
   void AdjListAdd(const std::string &kv_key, const std::string &id);
 
@@ -382,12 +385,6 @@ private:
    * 在 AddEdge 时调用。
    */
   void IncrementEdgeCount(const std::string &src, const std::string &dst);
-
-  /**
-   * 原子递减边计数器，返回递减后的值
-   * 在 DeleteEdge 时调用，返回 0 表示 (src,dst) 间已无其他边。
-   */
-  uint64_t DecrementEdgeCount(const std::string &src, const std::string &dst);
 };
 
 } // namespace graph

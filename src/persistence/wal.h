@@ -2,24 +2,16 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
-#include <sys/uio.h>
 #include <unistd.h>
 
 #include <algorithm>
-#include <atomic>
-#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <functional>
-#include <iostream>
-#include <map>
-#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
-#include <thread>
-#include <type_traits>
 #include <vector>
 
 #include "../base/serializer.h"
@@ -65,58 +57,28 @@ struct LogEntry {
 };
 
 /**
- * @brief Write-Ahead Log 实现
+ * @brief Write-Ahead Log 格式、只读扫描、恢复修复与文件编号管理器
  *
- * 核心功能：
- * 1. 异步日志写入：日志先写到内存缓冲，后台线程定期 fsync
- * 2. Checkpoint 协作：支持按 snapshot_lsn 过滤重放和清理旧 WAL
- * 3. 宕机恢复：按 WAL 文件序号顺序重放日志
+ * 缓存写入热路径由 GroupCommitManager 独占追加文件与 fsync；
+ * 本类仅负责 WAL 记录编解码、只读扫描、隔离恢复时的活动尾部修复、
+ * 文件编号与轮转路径同步以及已覆盖旧 WAL 清理。
  *
- * 线程安全：append/flush/rotate 的共享缓冲访问由内部锁保护
+ * 构造函数仅发现现有文件并计算路径，不创建目录、活动文件或后台线程。
  */
 class WriteAheadLog {
 public:
   /**
-   * @brief 构造函数
+   * @brief 构造函数（仅扫描目录并计算当前活动文件路径，不创建目录或文件）
    *
-   * @param data_dir 数据目录（存放 wal_<index>.log 和 snapshots/）
-   * @param buffer_size 日志缓冲区大小（字节），默认 1MB
-   * @param fsync_interval_ms 后台 fsync 间隔（毫秒），默认 1000ms
+   * @param data_dir 数据目录（存放 wal_<index>.log）
    */
-  explicit WriteAheadLog(const std::string &data_dir,
-                         size_t buffer_size = 1024 * 1024,
-                         int64_t fsync_interval_ms = 1000,
-                         bool manage_append_file = true);
+  explicit WriteAheadLog(const std::string &data_dir);
 
-  ~WriteAheadLog();
+  ~WriteAheadLog() = default;
 
   // 禁止拷贝
   WriteAheadLog(const WriteAheadLog &) = delete;
   WriteAheadLog &operator=(const WriteAheadLog &) = delete;
-
-  /**
-   * @brief 追加日志条目
-   *
-   * 将日志条目追加到内存缓冲区。
-   * 有三种触发 fsync 的时机：
-   *   1. 缓冲区满时，自动 fsync 后继续写入
-   *   2. 后台线程按 fsync_interval_ms_ 定期 fsync
-   *   3. fsync_interval_ms_ == 0 时为同步模式，每次 append 立即 fsync
-   *
-   * @param entry 日志条目
-   * @return 是否成功
-   */
-  bool append(const LogEntry &entry);
-
-  /**
-   * @brief 读取所有日志条目
-   *
-   * 从 WAL 文件读取全部条目，遇到校验和不匹配的损坏条目时截断。
-   * 用于宕机恢复时重放日志，通常配合 read_after_snapshot() 使用。
-   *
-   * @return 日志条目列表
-   */
-  std::vector<LogEntry> read_all();
 
   /// @brief How parsing one WAL file ended.
   enum class ParseStatus {
@@ -170,49 +132,6 @@ public:
                                   ParseStatus *status = nullptr) const;
 
   /**
-   * @brief 读取快照之后的日志（按 LSN 过滤）
-   *
-   * @param snapshot_lsn 快照时刻的 LSN（来自 SnapshotHeader::wal_lsn）
-   * @return 所有 entry.lsn > snapshot_lsn 的条目，顺序与文件一致
-   */
-  std::vector<LogEntry> read_after_snapshot(uint64_t snapshot_lsn);
-
-  /**
-   * @brief 轮转到新的 WAL 文件
-   *
-   * 调用方应保证没有并发 append/flush 正在进行。
-   *
-   * @return 轮转前的 WAL 文件路径
-   */
-  std::string rotate();
-
-  /**
-   * @brief 强制 fsync 到磁盘
-   *
-   * 通常不需要调用，后台线程会自动 fsync。
-   * fsync_interval_ms == 0 的同步模式不会启动后台线程，每次 append 会直接 fsync。
-   * 用于关键操作后确保数据持久化。
-   *
-   * @return 是否成功
-   */
-  bool flush();
-
-  /**
-   * @brief 启动后台 fsync 线程
-   *
-   * 后台线程定期将缓冲区数据 fsync 到磁盘。
-   * fsync_interval_ms == 0 时直接返回；重复调用安全。
-   */
-  void start_background_fsync();
-
-  /**
-   * @brief 停止后台 fsync 线程
-   *
-   * 调用此方法会等待后台线程退出；重复调用安全。
-   */
-  void stop_background_fsync();
-
-  /**
    * @brief 获取当前日志大小（字节）
    */
   size_t get_log_size() const;
@@ -258,52 +177,21 @@ public:
   // 返回 nullopt 表示校验和不匹配（条目损坏）
   static std::optional<LogEntry> deserialize_entry(const uint8_t *data, size_t size);
 
-  /**
-   * @brief 获取缓冲区中待 fsync 的字节数
-   */
-  size_t get_buffer_size() const;
-
-  /**
-   * @brief 清空当前 WAL 文件和内存缓冲区
-   *
-   * 谨慎使用！这会丢弃当前活动 WAL 文件中的持久化数据。
-   * 不会删除历史 WAL 文件或快照文件。
-   */
-  void clear_all();
-
 private:
-  std::string data_dir_;     // 数据目录
-  std::string wal_file_;     // WAL 文件路径
-  std::string snapshot_dir_; // 快照目录
+  std::string data_dir_; // 数据目录
+  std::string wal_file_; // 当前活动 WAL 文件路径
   uint64_t wal_file_index_ {1};
 
-  size_t buffer_size_;        // 缓冲区大小
-  int64_t fsync_interval_ms_; // fsync 间隔
-
-  std::vector<uint8_t> buffer_;     // 内存缓冲区
-  mutable std::mutex buffer_mutex_; // 缓冲区互斥锁
-
-  int wal_fd_ {-1}; // WAL 文件描述符（独立 WAL 模式使用）
-  bool manage_append_file_ {true}; // false 时由 GroupCommitManager 独占追加文件
-  bool active_tail_verified_ {false};
+  mutable std::mutex wal_state_mutex_; // 保护活动路径、编号与修复测试钩子
   std::function<int(int)> tail_repair_fsync_for_test_;
 
-  // 后台 fsync 线程
-  std::thread fsync_thread_;
-  mutable std::atomic<bool> fsync_running_ {false};
-  std::mutex fsync_lifecycle_mutex_;
-  std::condition_variable fsync_cv_;
-  std::mutex fsync_cv_mutex_;
-
   // 辅助函数
-  static int64_t current_time_ms();
   static std::string wal_filename_for_index(uint64_t index);
   static bool parse_wal_index(const std::string &filename, uint64_t &index);
-  void fsync_thread_main();
+  bool list_wal_files_checked(std::vector<std::string> &files,
+                              std::string *error_out) const;
+  bool sync_active_file_locked(uint64_t valid_bytes, std::string *error_out);
   bool repair_active_tail_locked(std::string *error_out);
-  bool write_to_buffer(const LogEntry &entry);
-  bool flush_buffer_to_disk();
-  void reopen_wal_file_locked(const std::string &filepath);
 };
 
 

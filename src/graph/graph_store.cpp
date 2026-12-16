@@ -92,28 +92,38 @@ void GraphContext::syncCountsFromStoreLocked() {
   std::unordered_map<std::string, std::string> actual_out_raw;
   std::unordered_map<std::string, std::string> actual_in_raw;
 
-  auto all_data = kv_->export_all_data();
-  for (const auto& [k, v] : all_data) {
-    if (k.size() >= 2 && k[0] == 'n' && k[1] == ':') {
-      ++nodes;
-    } else if (k.size() >= 2 && k[0] == 'e' && k[1] == ':') {
-      try {
-        Edge e = GraphSerializer::DeserializeEdge(v);
-        ++edges;
-        ++expected_ec[GraphStore::EdgeCountKey(e.src_id, e.dst_id)];
-        expected_out[GraphStore::AdjOutKey(e.src_id)].insert(e.dst_id);
-        expected_in[GraphStore::AdjInKey(e.dst_id)].insert(e.src_id);
-      } catch (const std::exception&) {
-        consistent = false;
-      }
-    } else if (k.size() >= 3 && k[0] == 'e' && k[1] == 'c' && k[2] == ':') {
-      actual_ec_raw.emplace(k, v);
-    } else if (k.size() >= 8 && k.compare(0, 8, "adj:out:") == 0) {
-      actual_out_raw.emplace(k, v);
-    } else if (k.size() >= 7 && k.compare(0, 7, "adj:in:") == 0) {
-      actual_in_raw.emplace(k, v);
-    }
-  }
+  kv_->for_each_shard_matching(
+      [&](const std::string& k, const std::string&) -> bool {
+        if (k.size() >= 2 && k[0] == 'n' && k[1] == ':') {
+          ++nodes;
+          return false;  // 仅计数，不复制节点值载荷
+        }
+        return (k.size() >= 2 && k[0] == 'e' && k[1] == ':') ||
+               (k.size() >= 3 && k[0] == 'e' && k[1] == 'c' && k[2] == ':') ||
+               (k.size() >= 8 && k.compare(0, 8, "adj:out:") == 0) ||
+               (k.size() >= 7 && k.compare(0, 7, "adj:in:") == 0);
+      },
+      [&](const std::vector<std::pair<std::string, std::string>>& batch) {
+        for (const auto& [k, v] : batch) {
+          if (k.size() >= 2 && k[0] == 'e' && k[1] == ':') {
+            try {
+              Edge e = GraphSerializer::DeserializeEdge(v);
+              ++edges;
+              ++expected_ec[GraphStore::EdgeCountKey(e.src_id, e.dst_id)];
+              expected_out[GraphStore::AdjOutKey(e.src_id)].insert(e.dst_id);
+              expected_in[GraphStore::AdjInKey(e.dst_id)].insert(e.src_id);
+            } catch (const std::exception&) {
+              consistent = false;
+            }
+          } else if (k.size() >= 3 && k[0] == 'e' && k[1] == 'c' && k[2] == ':') {
+            actual_ec_raw.emplace(k, v);
+          } else if (k.size() >= 8 && k.compare(0, 8, "adj:out:") == 0) {
+            actual_out_raw.emplace(k, v);
+          } else if (k.size() >= 7 && k.compare(0, 7, "adj:in:") == 0) {
+            actual_in_raw.emplace(k, v);
+          }
+        }
+      });
 
   // 校验边计数器 ec:{src}:{dst}
   if (actual_ec_raw.size() != expected_ec.size()) {
@@ -390,12 +400,6 @@ std::vector<std::string> GraphStore::LoadAdjList(const std::string &kv_key) cons
   return GraphSerializer::DeserializeAdjList(*val);
 }
 
-/** 将邻接表序列化后写回 KV */
-void GraphStore::SaveAdjList(const std::string &kv_key,
-                             const std::vector<std::string> &list) {
-  kv_->put(kv_key, GraphSerializer::SerializeAdjList(list));
-}
-
 /**
  * 向邻接表追加一个 id（自动去重）
  *
@@ -469,28 +473,7 @@ void GraphStore::IncrementEdgeCount(const std::string &src, const std::string &d
                        });
 }
 
-/**
- * 原子递减边计数器，返回递减后的值
- *
- * 在 DeleteEdge 中调用。
- * 返回 0 表示 (src, dst) 间已无其他边，调用方应清理邻接表。
- *
- * 注意：update_in_place 的回调在分片锁内执行，
- * 返回值的捕获通过引用完成，保证线程安全。
- */
-uint64_t GraphStore::DecrementEdgeCount(const std::string &src, const std::string &dst) {
-  uint64_t new_count = 0;
-  kv_->update_in_place(EdgeCountKey(src, dst),
-                       [&](const std::optional<std::string> &old_val) {
-                         uint64_t count = old_val ? std::stoull(*old_val) : 0;
-                         new_count = (count > 0) ? (count - 1) : 0;
-                         return std::to_string(new_count);
-                       });
-  return new_count;
-}
-
-/** 添加节点：序列化后写入 n:{node_id} */
-void GraphStore::AddNode(const Node &node) {
+void GraphStore::UpsertNode(const Node &node) {
   std::unique_lock<std::shared_mutex> lock(context_->mutex_);
   const std::string key = NodeKey(node.node_id);
   const bool existed = kv_->get(key).has_value();
@@ -503,6 +486,9 @@ void GraphStore::AddNode(const Node &node) {
     ++context_->node_count_;
   }
 }
+
+/** 添加节点：序列化后写入 n:{node_id} */
+void GraphStore::AddNode(const Node &node) { UpsertNode(node); }
 
 /** 查询节点：读取 n:{node_id} 后反序列化；不存在返回 nullopt */
 std::optional<Node> GraphStore::GetNode(const std::string &node_id) const {
@@ -518,19 +504,7 @@ std::optional<Node> GraphStore::GetNode(const std::string &node_id) const {
  * 只覆盖 n: Key，不碰 adj:out/adj:in（邻接表）和 vec:（embedding）。
  * 这样更新属性不会破坏图的拓扑结构。
  */
-void GraphStore::UpdateNode(const Node &node) {
-  std::unique_lock<std::shared_mutex> lock(context_->mutex_);
-  const std::string key = NodeKey(node.node_id);
-  const bool existed = kv_->get(key).has_value();
-  if (!existed && context_->max_nodes_ > 0 &&
-      context_->node_count_ + 1 > context_->max_nodes_) {
-    throw std::runtime_error("GraphStore: node quota exceeded");
-  }
-  kv_->put(key, GraphSerializer::SerializeNode(node));
-  if (!existed) {
-    ++context_->node_count_;
-  }
-}
+void GraphStore::UpdateNode(const Node &node) { UpsertNode(node); }
 
 /**
  * 删除节点（级联删除）
@@ -576,40 +550,53 @@ void GraphStore::DeleteNode(const std::string &node_id) {
     kv_->remove(AdjInKey(node_id));
     kv_->remove(EdgeCountKey(node_id, node_id));
 
-    // 删除以本节点为端点的所有边数据（e: Key），正确处理含 ':' / '\\' 的转义 ID
-    auto all_data = kv_->export_all_data();
-    for (const auto &[k, v] : all_data) {
-      if (k.size() < 2 || k[0] != 'e' || k[1] != ':') {
-        continue;
-      }
+    // 删除以本节点为端点的所有边数据（e: Key），正确处理含 ':' / '\\' 的转义 ID。
+    // 按分片仅筛选 e: 前缀键，先收集后修改，禁止在回调中重入 KV 写操作。
+    struct MatchedEdge {
+      std::string key;
       std::string src;
       std::string dst;
-      std::string label;
-      bool parsed = ParseEdgeKey(k, src, dst, label);
-      if (!parsed) {
-        try {
-          Edge e = GraphSerializer::DeserializeEdge(v);
-          src = std::move(e.src_id);
-          dst = std::move(e.dst_id);
-          parsed = true;
-        } catch (const std::exception &) {
-          continue;
+    };
+    std::vector<MatchedEdge> edges_to_delete;
+    kv_->for_each_shard_matching(
+        [](const std::string &k, const std::string &) -> bool {
+          return k.size() >= 2 && k[0] == 'e' && k[1] == ':';
+        },
+        [&](const std::vector<std::pair<std::string, std::string>> &batch) {
+          for (const auto &[k, v] : batch) {
+            std::string src;
+            std::string dst;
+            std::string label;
+            bool parsed = ParseEdgeKey(k, src, dst, label);
+            if (!parsed) {
+              try {
+                Edge e = GraphSerializer::DeserializeEdge(v);
+                src = std::move(e.src_id);
+                dst = std::move(e.dst_id);
+                parsed = true;
+              } catch (const std::exception &) {
+                continue;
+              }
+            }
+            if (src == node_id || dst == node_id) {
+              edges_to_delete.push_back(MatchedEdge{k, std::move(src), std::move(dst)});
+            }
+          }
+        });
+
+    for (const auto &edge : edges_to_delete) {
+      mutated = true;
+      if (kv_->remove(edge.key)) {
+        if (context_->edge_count_ > 0) {
+          --context_->edge_count_;
         }
       }
-      if (src == node_id || dst == node_id) {
-        mutated = true;
-        if (kv_->remove(k)) {
-          if (context_->edge_count_ > 0) {
-            --context_->edge_count_;
-          }
-        }
-        kv_->remove(EdgeCountKey(src, dst));
-        if (dst != node_id) {
-          AdjListRemove(AdjInKey(dst), node_id);
-        }
-        if (src != node_id) {
-          AdjListRemove(AdjOutKey(src), node_id);
-        }
+      kv_->remove(EdgeCountKey(edge.src, edge.dst));
+      if (edge.dst != node_id) {
+        AdjListRemove(AdjInKey(edge.dst), node_id);
+      }
+      if (edge.src != node_id) {
+        AdjListRemove(AdjOutKey(edge.src), node_id);
       }
     }
   } catch (...) {
@@ -734,24 +721,30 @@ std::vector<std::string> GraphStore::GetInNeighbors(const std::string &node_id) 
 
 void GraphStore::RebuildAdjacencyList() {
   std::unique_lock<std::shared_mutex> lock(context_->mutex_);
-  auto all_data = kv_->export_all_data();
 
   std::vector<std::string> keys_to_remove;
   std::vector<std::pair<std::string, std::string>> edge_entries;
   size_t node_count = 0;
-  for (const auto &[k, v] : all_data) {
-    if (k.size() > 4 && k.substr(0, 4) == "adj:") {
-      keys_to_remove.push_back(k);
-    } else if (k.size() > 3 && k.substr(0, 3) == "ec:") {
-      keys_to_remove.push_back(k);
-    } else if (k.size() >= 2 && k[0] == 'n' && k[1] == ':') {
-      ++node_count;
-    } else if (k.size() > 2 && k[0] == 'e' && k[1] == ':') {
-      edge_entries.push_back({k, v});
-    }
-  }
 
-  all_data.clear();
+  // 按分片仅筛选图元数据键（跳过 vec: 向量载荷，对 n:/adj:/ec: 不复制值），先收集后修改。
+  kv_->for_each_shard_matching(
+      [&](const std::string &k, const std::string &) -> bool {
+        if (k.size() >= 2 && k[0] == 'n' && k[1] == ':') {
+          ++node_count;
+          return false;
+        }
+        if ((k.size() > 4 && k.compare(0, 4, "adj:") == 0) ||
+            (k.size() > 3 && k.compare(0, 3, "ec:") == 0)) {
+          keys_to_remove.push_back(k);
+          return false;
+        }
+        return k.size() > 2 && k[0] == 'e' && k[1] == ':';
+      },
+      [&](const std::vector<std::pair<std::string, std::string>> &batch) {
+        for (const auto &[k, v] : batch) {
+          edge_entries.emplace_back(k, v);
+        }
+      });
 
   for (const auto &k : keys_to_remove) {
     kv_->remove(k);
@@ -960,18 +953,7 @@ GraphStore::SearchSimilarNodesAnnLocked(const std::vector<float> &query_embeddin
     if (hit.first.size() <= prefix_len || hit.first.rfind(kVecPrefix, 0) != 0) {
       continue;
     }
-    const std::string escaped = hit.first.substr(prefix_len);
-    std::string node_id;
-    node_id.reserve(escaped.size());
-    for (size_t i = 0; i < escaped.size(); ++i) {
-      if (escaped[i] == '\\' && i + 1 < escaped.size()) {
-        ++i;
-        node_id += escaped[i];
-      } else {
-        node_id += escaped[i];
-      }
-    }
-    results.emplace_back(std::move(node_id), 1.0f - hit.second);
+    results.emplace_back(UnescapeId(hit.first.substr(prefix_len)), 1.0f - hit.second);
   }
   return results;
 }
@@ -1024,17 +1006,7 @@ std::vector<std::pair<std::string, float>> GraphStore::SearchSimilarNodesExact(
           const float sim =
               VectorOps::CosineSimilarity_AVX2(query_ptr, node_ptr, query_dim);
 
-          const std::string escaped_id = k.substr(prefix_len);
-          std::string node_id;
-          node_id.reserve(escaped_id.size());
-          for (size_t i = 0; i < escaped_id.size(); ++i) {
-            if (escaped_id[i] == '\\' && i + 1 < escaped_id.size()) {
-              ++i;
-              node_id += escaped_id[i];
-            } else {
-              node_id += escaped_id[i];
-            }
-          }
+          std::string node_id = UnescapeId(k.substr(prefix_len));
 
           if (static_cast<int>(min_heap.size()) < top_k) {
             min_heap.push({sim, std::move(node_id)});
@@ -1054,6 +1026,68 @@ std::vector<std::pair<std::string, float>> GraphStore::SearchSimilarNodesExact(
     result.push_back({std::move(id), s});
   }
   std::reverse(result.begin(), result.end());
+  return result;
+}
+
+std::vector<Node> GraphStore::ExpandAndRankCandidates(
+    const std::vector<std::string> &entry_ids,
+    int hop_depth,
+    bool use_parallel) const {
+  std::unordered_set<std::string> entry_id_set(entry_ids.begin(), entry_ids.end());
+  std::unordered_map<std::string, int> expansion_depths;
+
+  auto merge_neighbors = [&](const std::unordered_map<std::string, int> &neighbors) {
+    for (const auto &[nb_id, dist] : neighbors) {
+      if (entry_id_set.count(nb_id) == 0) {
+        auto [it, inserted] = expansion_depths.emplace(nb_id, dist);
+        if (!inserted && dist < it->second) {
+          it->second = dist;
+        }
+      }
+    }
+  };
+
+  if (hop_depth >= 1) {
+    if (use_parallel) {
+      std::vector<std::future<std::unordered_map<std::string, int>>> futures;
+      futures.reserve(entry_ids.size());
+      for (const auto &entry_id : entry_ids) {
+        futures.push_back(thread_pool_->submit([this, entry_id, hop_depth]() {
+          invokeWorkerHookForTest();
+          return KHopNeighbors(entry_id, hop_depth);
+        }));
+      }
+      for (auto &fut : futures) {
+        merge_neighbors(fut.get());
+      }
+    } else {
+      for (const auto &entry_id : entry_ids) {
+        merge_neighbors(KHopNeighbors(entry_id, hop_depth));
+      }
+    }
+  }
+
+  std::vector<std::string> ordered_ids = entry_ids;
+  std::vector<std::pair<int, std::string>> expansion_ids;
+  expansion_ids.reserve(expansion_depths.size());
+  for (const auto &[node_id, depth] : expansion_depths) {
+    expansion_ids.emplace_back(depth, node_id);
+  }
+  std::sort(expansion_ids.begin(), expansion_ids.end());
+  ordered_ids.reserve(ordered_ids.size() + expansion_ids.size());
+  for (const auto &[depth, node_id] : expansion_ids) {
+    ordered_ids.push_back(node_id);
+  }
+
+  // 加载完整节点属性，保持入口优先和扩展结果的稳定顺序
+  std::vector<Node> result;
+  result.reserve(ordered_ids.size());
+  for (const auto &node_id : ordered_ids) {
+    auto node = GetNode(node_id);
+    if (node) {
+      result.push_back(std::move(*node));
+    }
+  }
   return result;
 }
 
@@ -1086,75 +1120,11 @@ std::vector<Node> GraphStore::GraphRAGQuery(const std::vector<float> &query_embe
     }
   }
 
-  // 并发 K-hop 扩展
-  // 策略：有线程池 且 入口节点 > 1 且 hop_depth >= 2 时并发，否则串行
-  // 线程池预创建线程，消除 std::async 每次创建线程的 50~200μs 开销
+  // 单向量并行阈值：有线程池 且 入口节点 > 1 且 hop_depth >= 2
   const bool use_parallel =
-      thread_pool_ && (static_cast<int>(entry_ids.size()) > 1) && (hop_depth >= 2);
-  std::unordered_map<std::string, int> expansion_depths;
-
-  if (use_parallel) {
-    // 并发路径：通过线程池提交 BFS 任务
-    // BFS 是纯读操作，ShardedCache 的 shared_lock 支持并发读，无锁竞争
-    std::vector<std::future<std::unordered_map<std::string, int>>> futures;
-    futures.reserve(entry_ids.size());
-    for (const auto &entry_id : entry_ids) {
-      futures.push_back(thread_pool_->submit([this, entry_id, hop_depth]() {
-        invokeWorkerHookForTest();
-        return KHopNeighbors(entry_id, hop_depth);
-      }));
-    }
-    for (auto &fut : futures) {
-      for (const auto &[nb_id, dist] : fut.get()) {
-        if (entry_id_set.count(nb_id) == 0) {
-          auto [it, inserted] = expansion_depths.emplace(nb_id, dist);
-          if (!inserted && dist < it->second) {
-            it->second = dist;
-          }
-        }
-      }
-    }
-  } else {
-    // 串行路径：单入口、浅 hop 或无线程池时使用
-    for (const auto &entry_id : entry_ids) {
-      for (const auto &[nb_id, dist] : KHopNeighbors(entry_id, hop_depth)) {
-        if (entry_id_set.count(nb_id) == 0) {
-          auto [it, inserted] = expansion_depths.emplace(nb_id, dist);
-          if (!inserted && dist < it->second) {
-            it->second = dist;
-          }
-        }
-      }
-    }
-  }
-
-  std::vector<std::string> ordered_ids = std::move(entry_ids);
-  std::vector<std::pair<int, std::string>> expansion_ids;
-  expansion_ids.reserve(expansion_depths.size());
-  for (const auto &[node_id, depth] : expansion_depths) {
-    expansion_ids.emplace_back(depth, node_id);
-  }
-  std::sort(expansion_ids.begin(), expansion_ids.end());
-  ordered_ids.reserve(ordered_ids.size() + expansion_ids.size());
-  for (const auto &[depth, node_id] : expansion_ids) {
-    ordered_ids.push_back(node_id);
-  }
-
-  // 加载完整节点属性，保持入口优先和扩展结果的稳定顺序
-  std::vector<Node> result;
-  result.reserve(ordered_ids.size());
-  for (const auto &node_id : ordered_ids) {
-    auto node = GetNode(node_id);
-    if (node) {
-      result.push_back(std::move(*node));
-    }
-  }
-  return result;
+      thread_pool_ && (entry_ids.size() > 1) && (hop_depth >= 2);
+  return ExpandAndRankCandidates(entry_ids, hop_depth, use_parallel);
 }
-
-} // namespace graph
-
-namespace graph {
 
 /**
  * GraphRAG 两阶段查询 (批量并发版)
@@ -1215,69 +1185,10 @@ std::vector<Node> GraphStore::GraphRAGQuery(
     return {};
   }
 
-  // 并发 K-hop 扩展
+  // 批量查询并行阈值：有线程池 且 入口节点 > 1 且 hop_depth >= 1
   const bool use_parallel_bfs =
       thread_pool_ && (all_entry_node_ids.size() > 1) && (hop_depth >= 1);
-  std::unordered_map<std::string, int> expansion_depths;
-
-  if (use_parallel_bfs) {
-    std::vector<std::future<std::unordered_map<std::string, int>>> bfs_futures;
-    bfs_futures.reserve(all_entry_node_ids.size());
-    for (const auto &entry_id : all_entry_node_ids) {
-      bfs_futures.push_back(thread_pool_->submit([this, entry_id, hop_depth]() {
-        invokeWorkerHookForTest();
-        return KHopNeighbors(entry_id, hop_depth);
-      }));
-    }
-
-    for (auto &fut : bfs_futures) {
-      for (const auto &[nb_id, dist] : fut.get()) {
-        if (seen_entry_node_ids.count(nb_id) == 0) {
-          auto [it, inserted] = expansion_depths.emplace(nb_id, dist);
-          if (!inserted && dist < it->second) {
-            it->second = dist;
-          }
-        }
-      }
-    }
-  } else {
-    // 串行路径
-    if (hop_depth >= 1) {
-      for (const auto &entry_id : all_entry_node_ids) {
-        for (const auto &[nb_id, dist] : KHopNeighbors(entry_id, hop_depth)) {
-          if (seen_entry_node_ids.count(nb_id) == 0) {
-            auto [it, inserted] = expansion_depths.emplace(nb_id, dist);
-            if (!inserted && dist < it->second) {
-              it->second = dist;
-            }
-          }
-        }
-      }
-    }
-  }
-
-  std::vector<std::string> ordered_ids = std::move(all_entry_node_ids);
-  std::vector<std::pair<int, std::string>> expansion_ids;
-  expansion_ids.reserve(expansion_depths.size());
-  for (const auto &[node_id, depth] : expansion_depths) {
-    expansion_ids.emplace_back(depth, node_id);
-  }
-  std::sort(expansion_ids.begin(), expansion_ids.end());
-  ordered_ids.reserve(ordered_ids.size() + expansion_ids.size());
-  for (const auto &[depth, node_id] : expansion_ids) {
-    ordered_ids.push_back(node_id);
-  }
-
-  // 加载完整节点属性，保持入口优先和扩展结果的稳定顺序
-  std::vector<Node> result;
-  result.reserve(ordered_ids.size());
-  for (const auto &node_id : ordered_ids) {
-    auto node = GetNode(node_id);
-    if (node) {
-      result.push_back(std::move(*node));
-    }
-  }
-  return result;
+  return ExpandAndRankCandidates(all_entry_node_ids, hop_depth, use_parallel_bfs);
 }
 } // namespace graph
 } // namespace minkv

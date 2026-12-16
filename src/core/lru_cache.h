@@ -24,10 +24,11 @@ namespace db {
 /**
  * @brief 为什么移除一个条目
  *
- * 三条删除路径在持久化层语义不同，回调必须能区分：
- *  - kExplicit：调用方显式 remove()，WAL 里已经有一条 DELETE；
- *  - kExpired：TTL 到期，PUT 记录里已带绝对过期时间，恢复时会被丢弃；
- *  - kEvicted：容量淘汰，除此之外没有任何持久化痕迹 —— 只有它需要补 DELETE。
+ * 供派生索引（如 ANN）或外部观察者区分删除来源：
+ *  - kExplicit：调用方显式 remove()；
+ *  - kExpired：TTL 到期清理；
+ *  - kEvicted：容量淘汰（持久化层已在 write_with_prepare 中将淘汰 DELETE 与 PUT
+ *              原子拼成单次 WAL 提交，on_erase 回调仅维护派生索引）。
  */
 enum class EraseReason : uint8_t { kExplicit, kExpired, kEvicted };
 
@@ -61,7 +62,6 @@ struct CacheStats {
   uint64_t last_miss_time_ms = 0;   // 最后未命中时间（毫秒时间戳）
 
   size_t peak_size = 0;  // 历史峰值大小
-  uint64_t peak_qps = 0; // 历史峰值 QPS（每秒查询数）
 
   // 总查询次数
   uint64_t total_gets() const { return hits + misses; }
@@ -406,7 +406,6 @@ public:
    * @brief 只读探测写入前状态：不清理过期键、不更新统计、不提升 LRU。
    */
   struct WriteProbe {
-    bool slot_exists = false;
     bool is_live = false;
     ttl::ExpiryInfo existing_expiry {};
     const V *live_value = nullptr;
@@ -1016,7 +1015,6 @@ LruCache<K, V, ThreadSafe>::probe_for_write(const K &key,
 
   auto it = map_.find(key);
   if (it != map_.end()) {
-    probe.slot_exists = true;
     const Node &node = *(it->second);
     if (!is_expired(node, now)) {
       probe.is_live = true;

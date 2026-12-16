@@ -20,6 +20,11 @@ void test_basic_group_commit() {
 
   minkv_test::ScopedTempDir tmp("group_commit_basic");
   GroupCommitManager manager(tmp.child("test_group_commit.log"));
+  auto zero_stats = manager.getStats();
+  assert(zero_stats.totalCommits == 0);
+  assert(zero_stats.totalBatches == 0);
+  assert(zero_stats.totalBytes == 0);
+  assert(zero_stats.avgBatchSize == 0.0);
   manager.start();
 
   // 测试同步提交
@@ -50,6 +55,11 @@ void test_basic_group_commit() {
   std::cout << "异步提交成功数: " << asyncResults.load() << "/10" << std::endl;
 
   auto stats = manager.getStats();
+  assert(stats.totalCommits == 13);
+  assert(stats.totalBatches > 0);
+  assert(stats.totalBytes > 0);
+  assert(stats.avgBatchSize ==
+         static_cast<double>(stats.totalCommits) / static_cast<double>(stats.totalBatches));
   std::cout << "统计信息:" << std::endl;
   std::cout << "  总提交数: " << stats.totalCommits << std::endl;
   std::cout << "  总批次数: " << stats.totalBatches << std::endl;

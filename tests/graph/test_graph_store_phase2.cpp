@@ -25,8 +25,10 @@
 #include <rapidcheck.h>
 
 #include <algorithm>
+#include <atomic>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/sharded_cache.h"
@@ -405,6 +407,219 @@ struct Arbitrary<Edge> {
 
 } // namespace rc
 
+bool test_v5_upsert_node_and_unescape_parity() {
+  auto kv = GraphStore::CreateReliableKVStore(64, 4);
+  GraphStore gs(kv, 1);
+  gs.context()->setQuotas(/*max_nodes=*/2, /*max_edges=*/0);
+
+  const std::string id1 = "ns:node\\1";
+  const std::string id2 = "a\\:b:c\\d";
+  const std::string id3 = "overflow:node";
+
+  gs.AddNode({id1, R"({"v":"1"})"});
+  CHECK(gs.context()->nodeCount() == 1, "AddNode increments nodeCount to 1");
+  gs.UpdateNode({id1, R"({"v":"2"})"});
+  CHECK(gs.context()->nodeCount() == 1, "UpdateNode on existing node keeps nodeCount 1");
+  auto got1 = gs.GetNode(id1);
+  CHECK(got1.has_value() && got1->properties_json == R"({"v":"2"})",
+        "UpdateNode updated payload");
+
+  gs.AddNode({id2, "{}"});
+  CHECK(gs.context()->nodeCount() == 2, "Second AddNode increments nodeCount to 2");
+  gs.UpdateNode({id2, R"({"k":"ok"})"});
+  CHECK(gs.context()->nodeCount() == 2, "UpdateNode at quota succeeds for existing node");
+
+  bool add_rejected = false;
+  try {
+    gs.AddNode({id3, "{}"});
+  } catch (const std::runtime_error &) {
+    add_rejected = true;
+  }
+  CHECK(add_rejected, "AddNode rejects over-quota new node");
+  CHECK(!gs.GetNode(id3).has_value(), "Rejected AddNode did not write to KV");
+  CHECK(gs.context()->nodeCount() == 2, "Rejected AddNode kept nodeCount unchanged");
+
+  bool update_rejected = false;
+  try {
+    gs.UpdateNode({id3, "{}"});
+  } catch (const std::runtime_error &) {
+    update_rejected = true;
+  }
+  CHECK(update_rejected, "UpdateNode rejects over-quota new node");
+  CHECK(!gs.GetNode(id3).has_value(), "Rejected UpdateNode did not write to KV");
+
+  gs.SetNodeEmbedding(id1, {1.0f, 0.0f});
+  gs.SetNodeEmbedding(id2, {0.8f, 0.6f});
+
+  auto exact_hits = gs.SearchSimilarNodes({1.0f, 0.0f}, 2);
+  CHECK(exact_hits.size() == 2, "Exact search returned 2 escaped-id nodes");
+  CHECK(exact_hits[0].first == id1 && exact_hits[1].first == id2,
+        "Exact search unescaped ':' and '\\' accurately");
+
+  CHECK(gs.EnableVectorIndex(/*dim=*/2, 8, 16, 64, 32), "EnableVectorIndex succeeded");
+  auto ann_hits = gs.SearchSimilarNodesAnn({1.0f, 0.0f}, 2);
+  CHECK(ann_hits.has_value() && ann_hits->size() == 2,
+        "ANN search returned 2 escaped-id nodes");
+  CHECK((*ann_hits)[0].first == exact_hits[0].first &&
+            (*ann_hits)[1].first == exact_hits[1].first,
+        "ANN and exact search return identical unescaped node IDs");
+
+  PASS("v5_upsert_node_and_unescape_parity");
+  return true;
+}
+
+bool test_v5_graphrag_parallel_thresholds() {
+  auto kv = GraphStore::CreateReliableKVStore(64, 4);
+  GraphStore serial_gs(kv, /*n_threads=*/1);
+  GraphStore parallel_gs(kv, /*n_threads=*/2);
+
+  for (const std::string &id : {"e1", "e2", "h1a", "h2a", "h1b", "h2b"}) {
+    serial_gs.AddNode({id, "{}"});
+  }
+  serial_gs.SetNodeEmbedding("e1", {1.0f, 0.0f});
+  serial_gs.SetNodeEmbedding("e2", {0.9f, 0.1f});
+  serial_gs.AddEdge({"e1", "h1a", "to", 1.0f, "{}"});
+  serial_gs.AddEdge({"h1a", "h2a", "to", 1.0f, "{}"});
+  serial_gs.AddEdge({"e2", "h1b", "to", 1.0f, "{}"});
+  serial_gs.AddEdge({"h1b", "h2b", "to", 1.0f, "{}"});
+
+  const std::vector<float> q = {1.0f, 0.0f};
+  auto entries = parallel_gs.SearchSimilarNodes(q, 2);
+  CHECK(entries.size() == 2 && entries[0].first != entries[1].first,
+        "Precondition: at least 2 distinct entry nodes");
+
+  std::atomic<int> hook_calls {0};
+  std::atomic<int> on_worker_calls {0};
+  std::atomic<int> lock_free_calls {0};
+  const std::thread::id caller_tid = std::this_thread::get_id();
+  parallel_gs.setWorkerHookForTest([&]() {
+    hook_calls.fetch_add(1, std::memory_order_relaxed);
+    if (std::this_thread::get_id() != caller_tid) {
+      on_worker_calls.fetch_add(1, std::memory_order_relaxed);
+    }
+    std::shared_lock<std::shared_mutex> sl(parallel_gs.context()->mutex(),
+                                           std::try_to_lock);
+    if (sl.owns_lock()) {
+      lock_free_calls.fetch_add(1, std::memory_order_relaxed);
+    }
+  });
+
+  auto ids_of = [](const std::vector<Node> &nodes) {
+    std::vector<std::string> ids;
+    ids.reserve(nodes.size());
+    for (const auto &n : nodes) {
+      ids.push_back(n.node_id);
+    }
+    return ids;
+  };
+
+  // 1. 单向量 + hop_depth = 1 -> 串行（不触发 worker hook）
+  hook_calls.store(0);
+  auto single_h1_par = parallel_gs.GraphRAGQuery(q, 2, 1);
+  auto single_h1_ser = serial_gs.GraphRAGQuery(q, 2, 1);
+  CHECK(hook_calls.load() == 0, "Single-vector hop=1 must stay serial");
+  CHECK(ids_of(single_h1_par) == ids_of(single_h1_ser),
+        "Single-vector hop=1 matches serial order");
+
+  // 2. 单向量 + hop_depth = 2 -> 并行（触发 worker hook，调用线程不持写锁）
+  hook_calls.store(0);
+  on_worker_calls.store(0);
+  lock_free_calls.store(0);
+  auto single_h2_par = parallel_gs.GraphRAGQuery(q, 2, 2);
+  auto single_h2_ser = serial_gs.GraphRAGQuery(q, 2, 2);
+  CHECK(hook_calls.load() == 2, "Single-vector hop=2 runs BFS on thread pool");
+  CHECK(on_worker_calls.load() == 2 && lock_free_calls.load() == 2,
+        "Single-vector hop=2 worker runs off caller thread without exclusive graph lock");
+  CHECK(ids_of(single_h2_par) == ids_of(single_h2_ser),
+        "Single-vector hop=2 matches serial order");
+
+  // 3. 批量（单查询向量，vector_top_k=2）+ hop_depth = 1 -> 并行 BFS
+  const std::vector<std::vector<float>> batch_q = {q};
+  hook_calls.store(0);
+  on_worker_calls.store(0);
+  auto batch_h1_par = parallel_gs.GraphRAGQuery(batch_q, 2, 1);
+  auto batch_h1_ser = serial_gs.GraphRAGQuery(batch_q, 2, 1);
+  CHECK(hook_calls.load() == 2 && on_worker_calls.load() == 2,
+        "Batch query hop=1 runs BFS on thread pool");
+  CHECK(ids_of(batch_h1_par) == ids_of(batch_h1_ser),
+        "Batch query hop=1 matches serial order");
+
+  // 4. 批量（单查询向量，vector_top_k=2）+ hop_depth = 2 -> 并行 BFS
+  hook_calls.store(0);
+  on_worker_calls.store(0);
+  auto batch_h2_par = parallel_gs.GraphRAGQuery(batch_q, 2, 2);
+  auto batch_h2_ser = serial_gs.GraphRAGQuery(batch_q, 2, 2);
+  CHECK(hook_calls.load() == 2 && on_worker_calls.load() == 2,
+        "Batch query hop=2 runs BFS on thread pool");
+  CHECK(ids_of(batch_h2_par) == ids_of(batch_h2_ser),
+        "Batch query hop=2 matches serial order");
+
+  parallel_gs.setWorkerHookForTest(nullptr);
+  PASS("v5_graphrag_parallel_thresholds");
+  return true;
+}
+
+bool test_v5_shard_filtered_graph_maintenance() {
+  auto kv = GraphStore::CreateReliableKVStore(64, 8);
+  std::vector<float> big_vec(128, 0.25f);
+  for (int i = 0; i < 50; ++i) {
+    kv->put("user:k" + std::to_string(i), "payload_" + std::to_string(i));
+    kv->vectorPut("vec:ext_" + std::to_string(i), big_vec);
+  }
+
+  GraphStore gs(kv, 1);
+  CHECK(gs.context()->nodeCount() == 0 && gs.context()->edgeCount() == 0,
+        "GraphContext init ignores non-graph and vec: keys");
+  CHECK(!gs.context()->needsRepair(), "Fresh context with external keys is consistent");
+
+  const std::string target = "esc:node\\x";
+  const std::string p1 = "peer:1";
+  const std::string p2 = "peer:2";
+  gs.AddNode({target, "{}"});
+  gs.AddNode({p1, "{}"});
+  gs.AddNode({p2, "{}"});
+  gs.SetNodeEmbedding(target, big_vec);
+  gs.SetNodeEmbedding(p1, big_vec);
+
+  gs.AddEdge({target, target, "self", 1.0f, "{}"});
+  gs.AddEdge({target, p1, "l1", 1.0f, "{}"});
+  gs.AddEdge({target, p1, "l2", 1.0f, "{}"});
+  gs.AddEdge({p2, target, "in:1", 1.0f, "{}"});
+  gs.AddEdge({p1, p2, "keep", 1.0f, "{}"});
+
+  CHECK(gs.context()->nodeCount() == 3 && gs.context()->edgeCount() == 5,
+        "Node/edge counts accurate before rebuild");
+  CHECK(gs.VerifyDerivedState(), "Derived state consistent before rebuild");
+
+  // 破坏邻接表与边计数器后重建
+  kv->remove("adj:out:peer\\:1");
+  kv->remove("adj:in:peer\\:2");
+  kv->remove("ec:peer\\:1:peer\\:2");
+  CHECK(!gs.VerifyDerivedState(), "Corruption detected before rebuild");
+
+  gs.RebuildAdjacencyList();
+  CHECK(gs.VerifyDerivedState(), "RebuildAdjacencyList restored consistency");
+  CHECK(gs.context()->nodeCount() == 3 && gs.context()->edgeCount() == 5,
+        "RebuildAdjacencyList preserved node/edge counts");
+  CHECK(kv->get("user:k0").has_value() && !kv->vectorGet("vec:ext_0").empty(),
+        "RebuildAdjacencyList left non-graph and external vec: keys untouched");
+
+  // 删除含转义字符、自环、多标签入/出边的节点
+  gs.DeleteNode(target);
+  CHECK(gs.VerifyDerivedState(), "Derived state consistent after DeleteNode");
+  CHECK(gs.context()->nodeCount() == 2 && gs.context()->edgeCount() == 1,
+        "DeleteNode decremented node and edge counts accurately");
+  CHECK(gs.GetOutNeighbors(p2).empty(), "Incoming predecessor out-adj cleaned");
+  CHECK(gs.GetInNeighbors(p1).empty(), "Outgoing neighbor in-adj cleaned");
+  auto p1_out = gs.GetOutNeighbors(p1);
+  CHECK(p1_out.size() == 1 && p1_out[0] == p2, "Unrelated edge preserved");
+  CHECK(kv->get("user:k0").has_value() && !kv->vectorGet("vec:ext_0").empty(),
+        "DeleteNode left non-graph and external vec: keys untouched");
+
+  PASS("v5_shard_filtered_graph_maintenance");
+  return true;
+}
+
 // ── Property-Based Tests
 // ──────────────────────────────────────────────────────
 
@@ -641,6 +856,9 @@ int main() {
   run(test_graphrag_result_ordering, "graphrag_result_ordering");
   run(test_graphrag_ordering_missing_nodes_and_ann,
       "graphrag_ordering_missing_nodes_and_ann");
+  run(test_v5_upsert_node_and_unescape_parity, "v5_upsert_node_and_unescape_parity");
+  run(test_v5_graphrag_parallel_thresholds, "v5_graphrag_parallel_thresholds");
+  run(test_v5_shard_filtered_graph_maintenance, "v5_shard_filtered_graph_maintenance");
 
   std::cout << "\n=== Unit Test Results: " << passed << " passed, " << failed
             << " failed ===\n";

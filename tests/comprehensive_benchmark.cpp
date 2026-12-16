@@ -15,7 +15,7 @@
 #include <thread>
 #include <vector>
 
-#include "../core/sharded_cache.h"
+#include "core/sharded_cache.h"
 
 using namespace minkv::db;
 using Cache = ShardedCache<std::string, std::string>;

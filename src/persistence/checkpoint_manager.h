@@ -75,10 +75,6 @@ public:
     std::chrono::minutes check_interval {10}; // 检查间隔 (10分钟)
     bool auto_cleanup = true;                 // 自动清理旧文件
     int keep_snapshot_count = 3;              // 保留快照数量
-
-    // 性能调优配置
-    bool enable_compression = false;            // 快照压缩 (暂未实现)
-    size_t write_buffer_size = 4 * 1024 * 1024; // 写入缓冲区 (4MB)
   };
 
   /**
@@ -171,7 +167,6 @@ public:
 
     // 性能统计
     std::chrono::milliseconds avg_checkpoint_duration {0}; // 平均耗时
-    double compression_ratio = 1.0;                        // 压缩比例 (未来扩展)
     size_t total_disk_saved = 0;                           // 累计节省磁盘空间
   };
 
@@ -202,10 +197,22 @@ public:
     snapshot_file_ops_ = std::move(ops);
   }
 
+  enum class RecoveryErrorKind {
+    kNone,
+    kAdmissionRejected,
+    kRuntimeError
+  };
+
   /// 返回最近一次 recover_from_disk() 失败的诊断信息（例如分片超容详情）。
   std::string last_recovery_error() const {
     std::lock_guard<std::mutex> lock(stats_mutex_);
     return last_recovery_error_;
+  }
+
+  /// 返回最近一次 recover_from_disk() 的错误分类，供门面区分逻辑拒绝与运行期故障。
+  RecoveryErrorKind last_recovery_error_kind() const {
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    return last_recovery_error_kind_;
   }
 
 private:
@@ -216,6 +223,7 @@ private:
   std::mutex checkpoint_mutex_;
   SnapshotFileOps snapshot_file_ops_;
   std::string last_recovery_error_;
+  RecoveryErrorKind last_recovery_error_kind_ {RecoveryErrorKind::kNone};
 
   // 后台检查线程
   std::atomic<bool> background_running_ {false};
@@ -460,11 +468,24 @@ bool SimpleCheckpointManager<K, V>::recover_from_disk() {
   std::lock_guard<std::mutex> checkpoint_lock(checkpoint_mutex_);
   std::cout << "[Recovery] Starting recovery from disk..." << std::endl;
 
-  auto set_recovery_error = [this](const std::string &msg) {
+  auto set_recovery_error = [this](const std::string &msg, RecoveryErrorKind kind) {
     std::lock_guard<std::mutex> lock(stats_mutex_);
     last_recovery_error_ = msg;
+    last_recovery_error_kind_ = kind;
   };
-  set_recovery_error("");
+  set_recovery_error("", RecoveryErrorKind::kNone);
+
+  typename ShardedCache<K, V>::RecoveryGuard recovery_guard;
+  std::string admission_error;
+  const auto admission = cache_->begin_recovery(recovery_guard, &admission_error);
+  if (admission == ShardedCache<K, V>::RecoveryAdmissionStatus::kRejected) {
+    set_recovery_error(admission_error, RecoveryErrorKind::kAdmissionRejected);
+    LOG_ERROR << admission_error;
+    return false;
+  }
+  if (admission == ShardedCache<K, V>::RecoveryAdmissionStatus::kNoOp) {
+    return true;
+  }
 
   try {
     // 1. 查找最新快照，直接读入临时集合 staged（不触碰当前缓存）
@@ -478,7 +499,7 @@ bool SimpleCheckpointManager<K, V>::recover_from_disk() {
     } else {
       if (!read_snapshot_file(latest_snapshot, staged, snapshot_lsn)) {
         const std::string msg = "[Recovery] Failed to read snapshot: " + latest_snapshot;
-        set_recovery_error(msg);
+        set_recovery_error(msg, RecoveryErrorKind::kRuntimeError);
         LOG_ERROR << msg;
         return false;
       }
@@ -490,7 +511,7 @@ bool SimpleCheckpointManager<K, V>::recover_from_disk() {
     std::vector<db::LogEntry> entries;
     std::string wal_error;
     if (!cache_->read_wal_after_lsn_strict(snapshot_lsn, entries, &wal_error)) {
-      set_recovery_error(wal_error);
+      set_recovery_error(wal_error, RecoveryErrorKind::kRuntimeError);
       return false;
     }
     std::stable_sort(entries.begin(),
@@ -553,8 +574,9 @@ bool SimpleCheckpointManager<K, V>::recover_from_disk() {
 
     // 5. 检查容量并原子发布状态与下一 LSN；失败时原样保留原缓存状态
     std::string publish_error;
-    if (!cache_->publish_recovered_state(live_records, max_lsn + 1, &publish_error)) {
-      set_recovery_error(publish_error);
+    if (!cache_->publish_recovered_state(
+            live_records, max_lsn + 1, &publish_error, &recovery_guard)) {
+      set_recovery_error(publish_error, RecoveryErrorKind::kRuntimeError);
       return false;
     }
 
@@ -569,7 +591,7 @@ bool SimpleCheckpointManager<K, V>::recover_from_disk() {
 
   } catch (const std::exception &e) {
     const std::string msg = std::string("[Recovery] Exception: ") + e.what();
-    set_recovery_error(msg);
+    set_recovery_error(msg, RecoveryErrorKind::kRuntimeError);
     LOG_ERROR << msg;
     return false;
   }

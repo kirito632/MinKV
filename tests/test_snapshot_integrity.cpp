@@ -103,16 +103,7 @@ void case_callback_throws_never_disables_shard() {
       assert(caught_exact);
     }
 
-    auto health = cache.getHealthStatus();
-    assert(health.disabled_shards.empty());
-    assert(health.healthy_shards == 1);
-    assert(health.total_shards == 1);
-    assert(health.overall_healthy);
-
-    cache.performHealthCheck();
-    health = cache.getHealthStatus();
-    assert(health.disabled_shards.empty());
-
+    // 多次回调异常后缓存与分片仍保持完整可用（不再依赖已清退的空壳 HealthStatus）
     assert(cache.get("A").value() == "alpha");
     assert(cache.size() == 1);
     auto exported = cache.export_all_data();
@@ -389,6 +380,108 @@ void case_concurrent_checkpoint_serialized() {
   std::printf("case concurrent-checkpoint-serialized ok\n");
 }
 
+// 迁自 src/tests/lsn_recovery_test.cpp：遗留 .tmp 快照不得干扰恢复。
+void case_ignore_incomplete_snapshot_tmp() {
+  minkv_test::ScopedTempDir tmp("t04_ignore_snap_tmp");
+  const std::string dir = tmp.path();
+
+  {
+    StrCache cache(64, 2);
+    cache.enable_persistence(dir, 10);
+    StrManager mgr(&cache, make_config(dir));
+
+    for (int i = 0; i < 5; ++i) {
+      cache.put("base_" + std::to_string(i), "v" + std::to_string(i));
+    }
+    assert(mgr.checkpoint_now());
+
+    for (int i = 0; i < 5; ++i) {
+      cache.put("delta_" + std::to_string(i), "v" + std::to_string(i));
+    }
+
+    const std::string snap_dir = dir + "/snapshots";
+    std::string latest_snapshot;
+    for (const auto &entry : std::filesystem::directory_iterator(snap_dir)) {
+      if (entry.is_regular_file() && entry.path().extension() == ".bin") {
+        latest_snapshot = entry.path().string();
+      }
+    }
+    assert(!latest_snapshot.empty());
+    std::filesystem::copy_file(latest_snapshot,
+                               snap_dir + "/snapshot_999999.bin.tmp",
+                               std::filesystem::copy_options::overwrite_existing);
+    cache.disable_persistence();
+  }
+
+  {
+    StrCache cache(64, 2);
+    cache.enable_persistence(dir, 10);
+    StrManager mgr(&cache, make_config(dir));
+    assert(mgr.recover_from_disk());
+    for (int i = 0; i < 5; ++i) {
+      assert(cache.get("base_" + std::to_string(i)).value() == "v" + std::to_string(i));
+      assert(cache.get("delta_" + std::to_string(i)).value() == "v" + std::to_string(i));
+    }
+    cache.disable_persistence();
+  }
+
+  std::printf("case ignore-incomplete-snapshot-tmp ok\n");
+}
+
+// 迁自 src/tests/lsn_recovery_test.cpp：兼容旧非补零快照文件名按数字 LSN 排序。
+void case_snapshot_lsn_numeric_order() {
+  minkv_test::ScopedTempDir tmp("t04_snap_numeric_lsn");
+  const std::string dir = tmp.path();
+
+  {
+    StrCache cache(64, 2);
+    cache.enable_persistence(dir, 10);
+    auto cfg = make_config(dir);
+    cfg.auto_cleanup = false;
+    cfg.keep_snapshot_count = 1;
+    StrManager mgr(&cache, cfg);
+
+    for (int i = 0; i < 9; ++i) {
+      cache.put("k" + std::to_string(i), "v" + std::to_string(i));
+    }
+    assert(mgr.checkpoint_now());
+    const std::string snap_dir = dir + "/snapshots";
+    std::filesystem::rename(mgr.get_stats().last_snapshot_file,
+                            snap_dir + "/snapshot_9.bin");
+
+    cache.put("k9", "v9");
+    assert(mgr.checkpoint_now());
+    std::filesystem::rename(mgr.get_stats().last_snapshot_file,
+                            snap_dir + "/snapshot_10.bin");
+
+    mgr.cleanup_old_snapshots();
+    cache.disable_persistence();
+  }
+
+  // 删除全部 WAL，强制仅依赖最新快照恢复
+  for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+    if (!entry.is_regular_file()) {
+      continue;
+    }
+    const std::string name = entry.path().filename().string();
+    if (name.rfind("wal_", 0) == 0 && name.size() > 4 &&
+        name.substr(name.size() - 4) == ".log") {
+      std::filesystem::remove(entry.path());
+    }
+  }
+
+  {
+    StrCache cache(64, 2);
+    cache.enable_persistence(dir, 10);
+    StrManager mgr(&cache, make_config(dir));
+    assert(mgr.recover_from_disk());
+    assert(cache.get("k9").value() == "v9");
+    cache.disable_persistence();
+  }
+
+  std::printf("case snapshot-lsn-numeric-order   ok\n");
+}
+
 } // namespace
 
 int main() {
@@ -400,6 +493,8 @@ int main() {
   run_publish_failure_stage(FailStage::kRenameFile, "rename_file");
   run_publish_failure_stage(FailStage::kFsyncDir, "fsync_dir");
   case_concurrent_checkpoint_serialized();
+  case_ignore_incomplete_snapshot_tmp();
+  case_snapshot_lsn_numeric_order();
   std::printf("test_snapshot_integrity: ALL PASSED\n");
   return 0;
 }

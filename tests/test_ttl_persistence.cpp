@@ -239,6 +239,21 @@ void case_expired_overwrite_hides_wal_permanent() {
   std::printf("case expired-overwrite-wal       ok\n");
 }
 
+std::vector<LogEntry> scan_wal_after_lsn(const std::string &dir, uint64_t after_lsn) {
+  minkv::db::WriteAheadLog scanner(dir);
+  std::vector<LogEntry> out;
+  for (const auto &path : scanner.list_wal_files()) {
+    auto scan = scanner.scanFile(path);
+    CHECK(scan.status == minkv::db::WriteAheadLog::ParseStatus::kOk);
+    for (auto &entry : scan.entries) {
+      if (entry.lsn > after_lsn) {
+        out.push_back(std::move(entry));
+      }
+    }
+  }
+  return out;
+}
+
 void case_expired_overwrite_hides_snapshot_permanent() {
   const std::string dir = fresh_dir("expired_overwrite_snapshot");
   {
@@ -311,8 +326,7 @@ void case_expired_overwrite_boundary_lsn_and_rewrite() {
   }
 
   {
-    minkv::db::WriteAheadLog wal(dir, 1024 * 1024, 0);
-    const auto after_entries = wal.read_after_snapshot(10);
+    const auto after_entries = scan_wal_after_lsn(dir, 10);
     bool found_post = false;
     for (const auto &entry : after_entries) {
       if (entry.op == LogEntry::PUT && entry.key == "post_recovery") {
@@ -397,12 +411,6 @@ void case_negative_and_overflow_ttl_rejected() {
     engine->enablePersistence(dir, 10);
     engine->put("kv_key", "kv_orig", 0);
     engine->vectorPut("vec_key", {1.0f, 2.0f, 3.0f}, 0);
-    // 等待后台组提交刷盘
-    sleep_ms(40);
-
-    minkv::db::WriteAheadLog wal_before(dir, 1024 * 1024, 0);
-    const size_t wal_count_before = wal_before.read_after_snapshot(0).size();
-    CHECK(wal_count_before == 2);
 
     // C++ KV & Vector
     CHECK(throws_invalid_argument([&]() { engine->put("kv_key", "bad", -1); }));
@@ -445,8 +453,10 @@ void case_negative_and_overflow_ttl_rejected() {
     CHECK(vec_after.size() == 3 && vec_after[0] == 1.0f);
 
     engine->disablePersistence();
-    minkv::db::WriteAheadLog wal_after(dir, 1024 * 1024, 0);
-    CHECK(wal_after.read_after_snapshot(0).size() == wal_count_before);
+    const auto wal_entries = scan_wal_after_lsn(dir, 0);
+    CHECK(wal_entries.size() == 2);
+    CHECK(wal_entries[0].op == LogEntry::PUT && wal_entries[0].key == "kv_key");
+    CHECK(wal_entries[1].op == LogEntry::PUT && wal_entries[1].key == "vec_key");
   }
   std::printf("case ttl-validation-rejected     ok\n");
 }
@@ -486,9 +496,8 @@ void case_controlled_clock_precision_and_boundaries() {
     CHECK(k1_live.has_value() && k1_live->expire_at_ms == kBaseWallMs + 102);
     CHECK(kz_live.has_value() && kz_live->expire_at_ms == 0);
 
-    // 验证 WAL 记录中的 expire_at_ms 同样向上取整至 base + 102 ms
-    minkv::db::WriteAheadLog wal(dir, 1024 * 1024, 0);
-    auto entries = wal.read_after_snapshot(0);
+    // 验证 WAL 记录中的 expire_at_ms 同样向上取整至 base + 102 ms（复用上述 cut_live 同步点）
+    auto entries = scan_wal_after_lsn(dir, 0);
     bool checked_wal_expiry = false;
     for (const auto &e : entries) {
       if (e.op == LogEntry::PUT && e.key == "k1") {
@@ -572,9 +581,8 @@ void case_update_in_place_and_wall_rollback_and_lock_wait() {
 
     // 检查 WAL 中 update_in_place 保留了原 wall_expiry_ms (base + 250)
     (void)cache.capture_checkpoint_cut();
-    minkv::db::WriteAheadLog wal(dir, 1024 * 1024, 0);
     bool found_v2 = false;
-    for (const auto &e : wal.read_after_snapshot(0)) {
+    for (const auto &e : scan_wal_after_lsn(dir, 0)) {
       if (e.op == LogEntry::PUT && e.key == "live" && e.value == "v2") {
         CHECK(e.expire_at_ms == kBaseWallMs + 250);
         found_v2 = true;

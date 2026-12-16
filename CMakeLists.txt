@@ -31,11 +31,6 @@ endif()
 # ==========================================
 # 编译期诊断开关（必须在 minkv_core 之前定义，保证库与消费者宏一致）
 # ==========================================
-option(GCM_LATENCY_TRACE "Enable GCM latency trace (validation logs)" OFF)
-if(GCM_LATENCY_TRACE)
-    message(STATUS "GCM_LATENCY_TRACE enabled - validation logs active")
-endif()
-
 option(HNSW_TRACE_DISTANCE "Count HNSW distance evaluations (benchmark only)" OFF)
 if(HNSW_TRACE_DISTANCE)
     message(STATUS "HNSW_TRACE_DISTANCE enabled - distance counts available")
@@ -117,9 +112,6 @@ add_library(minkv_core STATIC ${MINKV_CORE_SOURCES})
 target_include_directories(minkv_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(minkv_core PUBLIC pthread)
 
-if(GCM_LATENCY_TRACE)
-    target_compile_definitions(minkv_core PUBLIC GCM_LATENCY_TRACE)
-endif()
 if(HNSW_TRACE_DISTANCE)
     target_compile_definitions(minkv_core PUBLIC HNSW_TRACE_DISTANCE)
 endif()
@@ -141,19 +133,19 @@ target_link_libraries(test_vector_integration PRIVATE minkv_core)
 # 18M QPS 数据用 -O2 -march=native -mavx2 -mfma 测得
 # 优化级由 CMAKE_BUILD_TYPE 统一控制
 # ==========================================
-add_executable(comprehensive_benchmark src/tests/comprehensive_benchmark.cpp)
+add_executable(comprehensive_benchmark tests/comprehensive_benchmark.cpp)
 target_link_libraries(comprehensive_benchmark PRIVATE minkv_core)
 
 # ==========================================
 # 定向性能诊断测试 (Focused Perf Test)
 # ==========================================
-add_executable(focused_perf_test src/tests/focused_perf_test.cpp)
+add_executable(focused_perf_test tests/focused_perf_test.cpp)
 target_link_libraries(focused_perf_test PRIVATE minkv_core)
 
 # ==========================================
 # 微基准测试 (Micro Benchmark)
 # ==========================================
-add_executable(micro_benchmark src/tests/micro_benchmark.cpp)
+add_executable(micro_benchmark tests/micro_benchmark.cpp)
 target_link_libraries(micro_benchmark PRIVATE pthread)
 
 # ==========================================
