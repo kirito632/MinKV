@@ -5,9 +5,9 @@
  */
 
 #include <atomic>
-#include <cassert>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <future>
 #include <mutex>
@@ -20,6 +20,15 @@
 #include "core/sharded_cache.h"
 #include "persistence/checkpoint_manager.h"
 #include "test_temp_dir.h"
+
+// Snapshot creation and recovery must also execute under NDEBUG.
+#define CHECK(cond)                                                                  \
+  do {                                                                               \
+    if (!(cond)) {                                                                   \
+      std::fprintf(stderr, "CHECK failed: %s (%s:%d)\n", #cond, __FILE__, __LINE__); \
+      std::abort();                                                                  \
+    }                                                                                \
+  } while (false)
 
 namespace {
 
@@ -88,31 +97,31 @@ void case_callback_throws_never_disables_shard() {
     StrManager mgr(&cache, make_config(dir));
 
     cache.put("A", "alpha");
-    assert(cache.get("A").value() == "alpha");
+    CHECK(cache.get("A").value() == "alpha");
 
     for (int i = 0; i < 5; ++i) {
       bool caught_exact = false;
       try {
         cache.update_in_place("A",
                               [i](const std::optional<std::string> &cur) -> std::string {
-                                assert(cur.has_value() && *cur == "alpha");
+                                CHECK(cur.has_value() && *cur == "alpha");
                                 throw CustomUserError("boom-" + std::to_string(i));
                               });
       } catch (const CustomUserError &e) {
         caught_exact = (std::string(e.what()) == "boom-" + std::to_string(i));
       }
-      assert(caught_exact);
+      CHECK(caught_exact);
     }
 
     // 多次回调异常后缓存与分片仍保持完整可用（不再依赖已清退的空壳 HealthStatus）
-    assert(cache.get("A").value() == "alpha");
-    assert(cache.size() == 1);
+    CHECK(cache.get("A").value() == "alpha");
+    CHECK(cache.size() == 1);
     auto exported = cache.export_all_data();
-    assert(exported.size() == 1);
-    assert(exported.at("A") == "alpha");
+    CHECK(exported.size() == 1);
+    CHECK(exported.at("A") == "alpha");
 
-    assert(mgr.checkpoint_now());
-    assert(count_snapshot_bins(dir) == 1);
+    CHECK(mgr.checkpoint_now());
+    CHECK(count_snapshot_bins(dir) == 1);
   }
 
   // Restart and verify A is still present, then clear it and verify deletion persists.
@@ -120,22 +129,22 @@ void case_callback_throws_never_disables_shard() {
     StrCache cache(16, 1);
     cache.enable_persistence(dir, 10);
     StrManager mgr(&cache, make_config(dir));
-    assert(mgr.recover_from_disk());
-    assert(cache.size() == 1);
-    assert(cache.get("A").value() == "alpha");
+    CHECK(mgr.recover_from_disk());
+    CHECK(cache.size() == 1);
+    CHECK(cache.get("A").value() == "alpha");
 
     cache.clear();
-    assert(cache.size() == 0);
-    assert(!cache.get("A").has_value());
+    CHECK(cache.size() == 0);
+    CHECK(!cache.get("A").has_value());
   }
 
   {
     StrCache cache(16, 1);
     cache.enable_persistence(dir, 10);
     StrManager mgr(&cache, make_config(dir));
-    assert(mgr.recover_from_disk());
-    assert(cache.size() == 0);
-    assert(!cache.get("A").has_value());
+    CHECK(mgr.recover_from_disk());
+    CHECK(cache.size() == 0);
+    CHECK(!cache.get("A").has_value());
   }
 
   std::printf("case callback-throws-never-disables-shard ok\n");
@@ -223,19 +232,19 @@ void case_export_exception_aborts_checkpoint() {
     } catch (const std::runtime_error &) {
       cut_threw = true;
     }
-    assert(cut_threw);
+    CHECK(cut_threw);
 
     // Arm again for checkpoint_now(): must return false and write NO snapshot.
     ThrowingCopyValue::fail_on_copy_countdown.store(2, std::memory_order_release);
-    assert(!mgr.checkpoint_now());
-    assert(count_snapshot_bins(dir) == 0);
-    assert(count_tmp_files(dir) == 0);
-    assert(count_wal_files(dir) >= 1);
+    CHECK(!mgr.checkpoint_now());
+    CHECK(count_snapshot_bins(dir) == 0);
+    CHECK(count_tmp_files(dir) == 0);
+    CHECK(count_wal_files(dir) >= 1);
 
     // Disarm and verify normal checkpoint succeeds.
     ThrowingCopyValue::fail_on_copy_countdown.store(0, std::memory_order_release);
-    assert(mgr.checkpoint_now());
-    assert(count_snapshot_bins(dir) == 1);
+    CHECK(mgr.checkpoint_now());
+    CHECK(count_snapshot_bins(dir) == 1);
   }
 
   {
@@ -245,11 +254,11 @@ void case_export_exception_aborts_checkpoint() {
     cfg.data_dir = dir;
     cfg.auto_cleanup = false;
     ValManager mgr(&cache, cfg);
-    assert(mgr.recover_from_disk());
-    assert(cache.size() == 3);
-    assert(cache.get("k1")->payload == "v1");
-    assert(cache.get("k2")->payload == "v2");
-    assert(cache.get("k3")->payload == "v3");
+    CHECK(mgr.recover_from_disk());
+    CHECK(cache.size() == 3);
+    CHECK(cache.get("k1")->payload == "v1");
+    CHECK(cache.get("k2")->payload == "v2");
+    CHECK(cache.get("k3")->payload == "v3");
   }
 
   std::printf("case export-exception-aborts-checkpoint ok\n");
@@ -267,8 +276,8 @@ void run_publish_failure_stage(FailStage stage, const char *label) {
     StrManager mgr(&cache, make_config(dir));
 
     cache.put("k1", "v1");
-    assert(mgr.checkpoint_now());
-    assert(count_snapshot_bins(dir) == 1);
+    CHECK(mgr.checkpoint_now());
+    CHECK(count_snapshot_bins(dir) == 1);
 
     cache.put("k2", "v2");
     cache.put("k3", "v3");
@@ -305,18 +314,18 @@ void run_publish_failure_stage(FailStage stage, const char *label) {
 
     const size_t wal_before = count_wal_files(dir);
     mgr.set_snapshot_file_ops_for_test(std::move(ops));
-    assert(!mgr.checkpoint_now());
-    assert(count_tmp_files(dir) == 0);
+    CHECK(!mgr.checkpoint_now());
+    CHECK(count_tmp_files(dir) == 0);
 
     // WAL files needed for recovery must not have been cleaned up.
-    assert(count_wal_files(dir) >= wal_before);
+    CHECK(count_wal_files(dir) >= wal_before);
 
     if (stage == FailStage::kFsyncDir) {
       // Rename already happened, so the new complete snapshot is on disk.
-      assert(count_snapshot_bins(dir) == 2);
+      CHECK(count_snapshot_bins(dir) == 2);
     } else {
       // Failure before rename: only the previous complete snapshot exists.
-      assert(count_snapshot_bins(dir) == 1);
+      CHECK(count_snapshot_bins(dir) == 1);
     }
 
     // Subsequent write after failed checkpoint must also be recoverable.
@@ -328,12 +337,12 @@ void run_publish_failure_stage(FailStage stage, const char *label) {
     StrCache cache(64, 2);
     cache.enable_persistence(dir, 10);
     StrManager mgr(&cache, make_config(dir));
-    assert(mgr.recover_from_disk());
-    assert(cache.size() == 4);
-    assert(cache.get("k1").value() == "v1");
-    assert(cache.get("k2").value() == "v2");
-    assert(cache.get("k3").value() == "v3");
-    assert(cache.get("k4").value() == "v4");
+    CHECK(mgr.recover_from_disk());
+    CHECK(cache.size() == 4);
+    CHECK(cache.get("k1").value() == "v1");
+    CHECK(cache.get("k2").value() == "v2");
+    CHECK(cache.get("k3").value() == "v3");
+    CHECK(cache.get("k4").value() == "v4");
   }
 
   std::printf("case publish-failure-%-12s ok\n", label);
@@ -381,13 +390,13 @@ void case_concurrent_checkpoint_serialized() {
 
   std::thread t2([&]() { ok2 = mgr.checkpoint_now(); });
   std::this_thread::sleep_for(std::chrono::milliseconds(30));
-  assert(max_concurrent_writers.load() == 1);
+  CHECK(max_concurrent_writers.load() == 1);
   release_first.set_value();
 
   t1.join();
   t2.join();
-  assert(ok1 && ok2);
-  assert(max_concurrent_writers.load() == 1);
+  CHECK(ok1 && ok2);
+  CHECK(max_concurrent_writers.load() == 1);
 
   std::printf("case concurrent-checkpoint-serialized ok\n");
 }
@@ -405,7 +414,7 @@ void case_ignore_incomplete_snapshot_tmp() {
     for (int i = 0; i < 5; ++i) {
       cache.put("base_" + std::to_string(i), "v" + std::to_string(i));
     }
-    assert(mgr.checkpoint_now());
+    CHECK(mgr.checkpoint_now());
 
     for (int i = 0; i < 5; ++i) {
       cache.put("delta_" + std::to_string(i), "v" + std::to_string(i));
@@ -418,7 +427,7 @@ void case_ignore_incomplete_snapshot_tmp() {
         latest_snapshot = entry.path().string();
       }
     }
-    assert(!latest_snapshot.empty());
+    CHECK(!latest_snapshot.empty());
     std::filesystem::copy_file(latest_snapshot,
                                snap_dir + "/snapshot_999999.bin.tmp",
                                std::filesystem::copy_options::overwrite_existing);
@@ -429,10 +438,10 @@ void case_ignore_incomplete_snapshot_tmp() {
     StrCache cache(64, 2);
     cache.enable_persistence(dir, 10);
     StrManager mgr(&cache, make_config(dir));
-    assert(mgr.recover_from_disk());
+    CHECK(mgr.recover_from_disk());
     for (int i = 0; i < 5; ++i) {
-      assert(cache.get("base_" + std::to_string(i)).value() == "v" + std::to_string(i));
-      assert(cache.get("delta_" + std::to_string(i)).value() == "v" + std::to_string(i));
+      CHECK(cache.get("base_" + std::to_string(i)).value() == "v" + std::to_string(i));
+      CHECK(cache.get("delta_" + std::to_string(i)).value() == "v" + std::to_string(i));
     }
     cache.disable_persistence();
   }
@@ -456,13 +465,13 @@ void case_snapshot_lsn_numeric_order() {
     for (int i = 0; i < 9; ++i) {
       cache.put("k" + std::to_string(i), "v" + std::to_string(i));
     }
-    assert(mgr.checkpoint_now());
+    CHECK(mgr.checkpoint_now());
     const std::string snap_dir = dir + "/snapshots";
     std::filesystem::rename(mgr.get_stats().last_snapshot_file,
                             snap_dir + "/snapshot_9.bin");
 
     cache.put("k9", "v9");
-    assert(mgr.checkpoint_now());
+    CHECK(mgr.checkpoint_now());
     std::filesystem::rename(mgr.get_stats().last_snapshot_file,
                             snap_dir + "/snapshot_10.bin");
 
@@ -486,8 +495,8 @@ void case_snapshot_lsn_numeric_order() {
     StrCache cache(64, 2);
     cache.enable_persistence(dir, 10);
     StrManager mgr(&cache, make_config(dir));
-    assert(mgr.recover_from_disk());
-    assert(cache.get("k9").value() == "v9");
+    CHECK(mgr.recover_from_disk());
+    CHECK(cache.get("k9").value() == "v9");
     cache.disable_persistence();
   }
 
