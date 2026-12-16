@@ -5,7 +5,6 @@
 #include <condition_variable>
 #include <functional>
 #include <mutex>
-#include <random>
 #include <thread>
 #include <vector>
 
@@ -21,7 +20,7 @@ namespace base {
  * 设计特点：
  * - 非阻塞设计：使用 try_lock() 避免与业务线程竞争
  * - 随机采样：每次随机选择少量 key 检查，分摊删除成本
- * - 自适应频率：根据过期 key 比例动态调整检查频率
+ * - 固定检查间隔，按轮统计过期比例与实际检查耗时
  * - 分片友好：支持分片缓存，每个分片独立处理
  *
  * 这是 Redis、Memcached 等缓存系统的核心技术，
@@ -112,7 +111,7 @@ private:
    * @param shard_id 分片ID
    * @return 本次删除的过期key数量
    *
-   * 随机采样 + 非阻塞锁 + 自适应频率
+   * 由分片回调执行随机采样与非阻塞加锁
    */
   size_t processShard(size_t shard_id);
 
@@ -130,9 +129,7 @@ private:
   uint64_t total_skipped_;             ///< 总跳过次数
   std::vector<double> expired_ratios_; ///< 过期比例历史记录
 
-  // 随机数生成器
-  std::mt19937 rng_;                                 ///< 随机数生成器
-  std::uniform_int_distribution<size_t> shard_dist_; ///< 分片选择分布
+  std::chrono::steady_clock::duration total_check_time_ {};
 
   // 条件变量和互斥锁，用于可中断的睡眠
   std::condition_variable stop_cv_; ///< 停止信号条件变量

@@ -111,13 +111,15 @@ public:
   /**
    * @brief 严格读取 snapshot_lsn 之后的日志供恢复使用。
    *
+   * - 缓存已打开追加文件时传 require_active=true，活动文件消失必须拒绝恢复。
    * - 封闭文件必须为 kOk；任何残缺、损坏或 I/O 错误均停止恢复并报告路径与偏移。
    * - 最新活动文件允许修复可确认的 kTruncated 尾部（truncate + fsync 成功后继续）；
    *   修复失败或遇到 kCorrupt / kIoError 均停止恢复并保留原文件。
    */
   bool read_after_snapshot_strict(uint64_t snapshot_lsn,
                                   std::vector<LogEntry> &out_entries,
-                                  std::string *error_out = nullptr);
+                                  std::string *error_out = nullptr,
+                                  bool require_active = false);
 
   /// 最小测试钩子：替换 repair_active_tail 的 fsync 调用（为空时调用真实 ::fsync）。
   void set_tail_repair_fsync_for_test(std::function<int(int)> fsync_fn);
@@ -128,6 +130,7 @@ public:
    * @param status 非空时写入解析结果。调用方**不能**把 kCorrupt / kIoError
    *               当成"文件是空的"：损坏条目之后可能还有可用记录。
    */
+  [[deprecated("Use scanFile and check its status before consuming entries")]]
   std::vector<LogEntry> read_file(const std::string &filepath,
                                   ParseStatus *status = nullptr) const;
 

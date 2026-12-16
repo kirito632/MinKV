@@ -510,7 +510,8 @@ bool SimpleCheckpointManager<K, V>::recover_from_disk() {
     // 2. 严格读取并按 LSN 排序 snapshot_lsn 之后的 WAL 条目（含活动文件尾部残片修复）
     std::vector<db::LogEntry> entries;
     std::string wal_error;
-    if (!cache_->read_wal_after_lsn_strict(snapshot_lsn, entries, &wal_error)) {
+    if (!cache_->read_wal_after_lsn_strict(
+            recovery_guard, snapshot_lsn, entries, &wal_error)) {
       set_recovery_error(wal_error, RecoveryErrorKind::kRuntimeError);
       return false;
     }
@@ -575,7 +576,7 @@ bool SimpleCheckpointManager<K, V>::recover_from_disk() {
     // 5. 检查容量并原子发布状态与下一 LSN；失败时原样保留原缓存状态
     std::string publish_error;
     if (!cache_->publish_recovered_state(
-            live_records, max_lsn + 1, &publish_error, &recovery_guard)) {
+            live_records, max_lsn + 1, &publish_error, recovery_guard)) {
       set_recovery_error(publish_error, RecoveryErrorKind::kRuntimeError);
       return false;
     }
@@ -1042,23 +1043,15 @@ template <typename K, typename V>
 std::vector<std::string> SimpleCheckpointManager<K, V>::list_snapshot_files() const {
   std::vector<std::string> files;
 
-  try {
-    std::string snapshots_dir = get_snapshots_dir();
-
-    if (!std::filesystem::exists(snapshots_dir)) {
-      return files;
-    }
-
-    for (const auto &entry : std::filesystem::directory_iterator(snapshots_dir)) {
-      if (entry.is_regular_file()) {
-        std::string filename = entry.path().filename().string();
-        if (parse_snapshot_lsn(filename).has_value()) {
-          files.push_back(filename);
-        }
+  // A partial directory listing cannot safely select a recovery snapshot.
+  const auto dir = get_snapshots_dir();
+  if (std::filesystem::exists(dir)) {
+    for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+      const auto name = entry.path().filename().string();
+      if (parse_snapshot_lsn(name).has_value() && entry.is_regular_file()) {
+        files.push_back(name);
       }
     }
-  } catch (const std::exception &e) {
-    LOG_ERROR << "[Snapshot] Error listing files: " << e.what();
   }
 
   return files;

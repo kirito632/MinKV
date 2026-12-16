@@ -435,7 +435,7 @@ void GraphStore::AdjListRemove(const std::string &kv_key, const std::string &id)
     auto it = std::find(list.begin(), list.end(), id);
     if (it == list.end()) {
       // id 不在列表里，返回原值（不做任何修改）
-      became_empty = false;
+      became_empty = list.empty();
       return old_val.value_or("");
     }
     list.erase(it);
@@ -525,39 +525,13 @@ void GraphStore::DeleteNode(const std::string &node_id) {
       mutated = true;
     }
 
-    // 从所有出边邻居的入边邻接表中移除本节点，并清理对应边计数器
-    auto out_neighbors = LoadAdjList(AdjOutKey(node_id));
-    for (const auto &nb : out_neighbors) {
-      mutated = true;
-      if (nb != node_id) {
-        AdjListRemove(AdjInKey(nb), node_id);
-      }
-      kv_->remove(EdgeCountKey(node_id, nb));
-    }
-
-    // 从所有入边前驱的出边邻接表中移除本节点，并清理对应边计数器
-    auto in_predecessors = LoadAdjList(AdjInKey(node_id));
-    for (const auto &pred : in_predecessors) {
-      mutated = true;
-      if (pred != node_id) {
-        AdjListRemove(AdjOutKey(pred), node_id);
-      }
-      kv_->remove(EdgeCountKey(pred, node_id));
-    }
-
-    // 删除本节点自己的邻接表与自环计数器
-    kv_->remove(AdjOutKey(node_id));
-    kv_->remove(AdjInKey(node_id));
-    kv_->remove(EdgeCountKey(node_id, node_id));
-
-    // 删除以本节点为端点的所有边数据（e: Key），正确处理含 ':' / '\\' 的转义 ID。
-    // 按分片仅筛选 e: 前缀键，先收集后修改，禁止在回调中重入 KV 写操作。
-    struct MatchedEdge {
-      std::string key;
-      std::string src;
-      std::string dst;
-    };
-    std::vector<MatchedEdge> edges_to_delete;
+    // 合并邻接表和边记录中的端点。每个方向只清理一次，避免多标签边
+    // 再次 update_in_place 时把已删除的邻接表重新写成空键。
+    const auto out = LoadAdjList(AdjOutKey(node_id));
+    const auto in = LoadAdjList(AdjInKey(node_id));
+    std::unordered_set<std::string> successors(out.begin(), out.end());
+    std::unordered_set<std::string> predecessors(in.begin(), in.end());
+    std::vector<std::string> edges_to_delete;
     kv_->for_each_shard_matching(
         [](const std::string &k, const std::string &) -> bool {
           return k.size() >= 2 && k[0] == 'e' && k[1] == ':';
@@ -579,26 +553,35 @@ void GraphStore::DeleteNode(const std::string &node_id) {
               }
             }
             if (src == node_id || dst == node_id) {
-              edges_to_delete.push_back(MatchedEdge{k, std::move(src), std::move(dst)});
+              edges_to_delete.push_back(k);
+              if (src == node_id) {
+                successors.insert(std::move(dst));
+              } else {
+                predecessors.insert(std::move(src));
+              }
             }
           }
         });
 
-    for (const auto &edge : edges_to_delete) {
-      mutated = true;
-      if (kv_->remove(edge.key)) {
-        if (context_->edge_count_ > 0) {
-          --context_->edge_count_;
-        }
-      }
-      kv_->remove(EdgeCountKey(edge.src, edge.dst));
-      if (edge.dst != node_id) {
-        AdjListRemove(AdjInKey(edge.dst), node_id);
-      }
-      if (edge.src != node_id) {
-        AdjListRemove(AdjOutKey(edge.src), node_id);
+    mutated = true;
+    for (const auto &key : edges_to_delete) {
+      if (kv_->remove(key) && context_->edge_count_ > 0) {
+        --context_->edge_count_;
       }
     }
+    successors.erase(node_id);
+    predecessors.erase(node_id);
+    for (const auto &dst : successors) {
+      AdjListRemove(AdjInKey(dst), node_id);
+      kv_->remove(EdgeCountKey(node_id, dst));
+    }
+    for (const auto &src : predecessors) {
+      AdjListRemove(AdjOutKey(src), node_id);
+      kv_->remove(EdgeCountKey(src, node_id));
+    }
+    kv_->remove(AdjOutKey(node_id));
+    kv_->remove(AdjInKey(node_id));
+    kv_->remove(EdgeCountKey(node_id, node_id));
   } catch (...) {
     if (mutated) {
       context_->needs_repair_ = true;
@@ -750,6 +733,8 @@ void GraphStore::RebuildAdjacencyList() {
     kv_->remove(k);
   }
 
+  // 保持原有按边键排序的重建顺序，避免分片和 LRU 顺序影响等长路径。
+  std::sort(edge_entries.begin(), edge_entries.end());
   size_t edge_count = 0;
   for (const auto &[k, v] : edge_entries) {
     (void)k;

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <future>
 #include <iterator>
@@ -29,6 +30,9 @@
 
 namespace minkv {
 namespace db {
+
+template <typename K, typename V>
+class SimpleCheckpointManager;
 
 /**
  * @brief 分片缓存系统
@@ -424,15 +428,6 @@ public:
   }
 
   /**
-   * @brief 重置 LSN 计数器（仅供 recover_from_disk 调用）
-   *
-   * 恢复完成后将 global_lsn_ 设置为 max_lsn+1，
-   * 确保后续写入不与已恢复的 LSN 冲突。
-   * 调用时必须保证无并发写入。
-   */
-  void reset_lsn(uint64_t lsn) { global_lsn_.store(lsn, std::memory_order_relaxed); }
-
-  /**
    * @brief 获取当前 WAL 文件大小（字节）
    *
    * 供 CheckpointManager::should_checkpoint 使用，
@@ -441,20 +436,6 @@ public:
   size_t get_wal_size() const {
     std::lock_guard<std::mutex> lock(persistence_mutex_);
     return wal_ ? wal_->get_log_size() : 0;
-  }
-
-  /**
-   * @brief 严格读取 lsn > snapshot_lsn 的 WAL 条目，并在恢复阶段修复活动文件尾部残片。
-   */
-  bool read_wal_after_lsn_strict(uint64_t snapshot_lsn,
-                                 std::vector<db::LogEntry> &out_entries,
-                                 std::string *error_out = nullptr) {
-    std::lock_guard<std::mutex> lock(persistence_mutex_);
-    if (!wal_) {
-      out_entries.clear();
-      return true;
-    }
-    return wal_->read_after_snapshot_strict(snapshot_lsn, out_entries, error_out);
   }
 
   /// 最小测试钩子：替换当前及后续启用会话的 WAL 尾部修复 fsync。
@@ -484,57 +465,52 @@ public:
     fail_next_rotation_enqueue_for_test_.store(true, std::memory_order_release);
   }
 
+  /// 仅供测试：使下一次持久化写路径的 WAL 入队返回失败。
+  void fail_next_wal_enqueue_for_test() {
+    fail_next_wal_enqueue_for_test_.store(true, std::memory_order_release);
+  }
+
+private:
+  friend class SimpleCheckpointManager<K, V>;
+
   enum class RecoveryAdmissionStatus {
     kProceed,
     kNoOp,
     kRejected
   };
 
-  /// RAII guard for an active recovery session; rolls back recovering_ and
-  /// restores the prior recovery_required_ flag unless disarmed by publish.
+  // Only begin_recovery can arm this guard. A failed recovery leaves the
+  // original recovery_required_ untouched and releases the session on exit.
   class RecoveryGuard {
+    friend class ShardedCache;
+    ShardedCache *owner_ {nullptr};
+
   public:
     RecoveryGuard() = default;
-    RecoveryGuard(ShardedCache *cache, bool prev_recovery_required)
-        : cache_(cache),
-          prev_recovery_required_(prev_recovery_required),
-          active_(true) {}
-    ~RecoveryGuard() {
-      if (active_ && cache_) {
-        cache_->abort_recovery(prev_recovery_required_);
-      }
-    }
     RecoveryGuard(const RecoveryGuard &) = delete;
     RecoveryGuard &operator=(const RecoveryGuard &) = delete;
-    RecoveryGuard(RecoveryGuard &&other) noexcept
-        : cache_(other.cache_),
-          prev_recovery_required_(other.prev_recovery_required_),
-          active_(other.active_) {
-      other.cache_ = nullptr;
-      other.active_ = false;
-    }
-    RecoveryGuard &operator=(RecoveryGuard &&other) noexcept {
-      if (this != &other) {
-        if (active_ && cache_) {
-          cache_->abort_recovery(prev_recovery_required_);
-        }
-        cache_ = other.cache_;
-        prev_recovery_required_ = other.prev_recovery_required_;
-        active_ = other.active_;
-        other.cache_ = nullptr;
-        other.active_ = false;
+
+    ~RecoveryGuard() {
+      if (owner_) {
+        owner_->abort_recovery();
       }
-      return *this;
     }
-
-    bool active() const noexcept { return active_; }
-    void disarm() noexcept { active_ = false; }
-
-  private:
-    ShardedCache *cache_ {nullptr};
-    bool prev_recovery_required_ {false};
-    bool active_ {false};
   };
+
+  bool read_wal_after_lsn_strict(const RecoveryGuard &guard,
+                                 uint64_t snapshot_lsn,
+                                 std::vector<db::LogEntry> &entries,
+                                 std::string *error_out) {
+    std::lock_guard<std::mutex> lock(persistence_mutex_);
+    if (guard.owner_ != this || !wal_ || !recovering_.load(std::memory_order_acquire)) {
+      *error_out = "[Recovery] No active recovery session";
+      return false;
+    }
+    return wal_->read_after_snapshot_strict(snapshot_lsn,
+                                            entries,
+                                            error_out,
+                                            /*require_active=*/true);
+  }
 
   /**
    * @brief 检查恢复准入并在允许实际读盘恢复时创建 RAII 守卫。
@@ -547,7 +523,7 @@ public:
   /**
    * @brief 恢复失败或异常退出时由 RecoveryGuard 调用，恢复原准入状态。
    */
-  void abort_recovery(bool prev_recovery_required);
+  void abort_recovery();
 
   /**
    * @brief 原子发布恢复状态（由 SimpleCheckpointManager::recover_from_disk 调用）
@@ -556,18 +532,11 @@ public:
    * 当前缓存状态，不修改任何分片或 LSN。校验通过后在临时结构中装填所有分片
    * 并统一替换，不触发业务回调、普通淘汰或 WAL 追加。
    */
-  bool publish_recovered_state(
-      const std::vector<std::pair<K, SnapshotRecord>> &records,
-      uint64_t next_lsn,
-      std::string *error_out = nullptr,
-      RecoveryGuard *guard = nullptr);
+  bool publish_recovered_state(const std::vector<std::pair<K, SnapshotRecord>> &records,
+                               uint64_t next_lsn,
+                               std::string *error_out,
+                               RecoveryGuard &guard);
 
-  /// 仅供测试：使下一次持久化写路径的 WAL 入队返回失败。
-  void fail_next_wal_enqueue_for_test() {
-    fail_next_wal_enqueue_for_test_.store(true, std::memory_order_release);
-  }
-
-private:
   /**
    * @brief 增强的LRU缓存分片
    */
@@ -829,64 +798,15 @@ private:
     return norm;
   }
 
-  static bool has_persistence_history(const std::string &data_dir) {
-    std::error_code ec;
-    if (!std::filesystem::exists(data_dir, ec) ||
-        !std::filesystem::is_directory(data_dir, ec)) {
+  static bool has_snapshot(const std::string &data_dir) {
+    const auto dir = std::filesystem::path(data_dir) / "snapshots";
+    if (!std::filesystem::exists(dir)) {
       return false;
     }
-    for (const auto &entry : std::filesystem::directory_iterator(data_dir, ec)) {
-      if (ec) {
-        break;
-      }
-      if (!entry.is_regular_file(ec)) {
-        continue;
-      }
-      const std::string name = entry.path().filename().string();
-      if (name.size() >= 9 && name.rfind("wal_", 0) == 0 &&
-          name.substr(name.size() - 4) == ".log") {
-        if (entry.file_size(ec) > 0 && !ec) {
-          return true;
-        }
-      }
-    }
-    const std::filesystem::path snapshots_dir =
-        std::filesystem::path(data_dir) / "snapshots";
-    if (std::filesystem::exists(snapshots_dir, ec) &&
-        std::filesystem::is_directory(snapshots_dir, ec)) {
-      for (const auto &entry : std::filesystem::directory_iterator(snapshots_dir, ec)) {
-        if (ec) {
-          break;
-        }
-        if (!entry.is_regular_file(ec)) {
-          continue;
-        }
-        const std::string name = entry.path().filename().string();
-        if (name.size() > 13 && name.rfind("snapshot_", 0) == 0 &&
-            name.substr(name.size() - 4) == ".bin") {
-          return true;
-        }
-      }
-    }
-    return false;
-  }
-
-  static bool has_any_wal_file(const std::string &data_dir) {
-    std::error_code ec;
-    if (!std::filesystem::exists(data_dir, ec) ||
-        !std::filesystem::is_directory(data_dir, ec)) {
-      return false;
-    }
-    for (const auto &entry : std::filesystem::directory_iterator(data_dir, ec)) {
-      if (ec) {
-        break;
-      }
-      if (!entry.is_regular_file(ec)) {
-        continue;
-      }
-      const std::string name = entry.path().filename().string();
-      if (name.size() >= 9 && name.rfind("wal_", 0) == 0 &&
-          name.substr(name.size() - 4) == ".log") {
+    for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+      const auto name = entry.path().filename().string();
+      if (name.size() > 13 && name.rfind("snapshot_", 0) == 0 &&
+          name.compare(name.size() - 4, 4, ".bin") == 0 && entry.is_regular_file()) {
         return true;
       }
     }
@@ -1300,10 +1220,6 @@ void ShardedCache<K, V>::enable_persistence(const std::string &data_dir,
         "[Persistence] Cannot switch persistence directory on a non-empty instance");
   }
 
-  // 在创建空 wal_1.log 前检查目录是否已有历史记录或已存在的零字节 WAL
-  const bool history_present = has_persistence_history(data_dir);
-  const bool has_existing_zero_wal = !history_present && has_any_wal_file(data_dir);
-
   std::unique_ptr<WriteAheadLog> new_wal;
   std::shared_ptr<base::GroupCommitManager> new_gcm;
 
@@ -1314,7 +1230,13 @@ void ShardedCache<K, V>::enable_persistence(const std::string &data_dir,
     if (wal_tail_repair_fsync_for_test_) {
       new_wal->set_tail_repair_fsync_for_test(wal_tail_repair_fsync_for_test_);
     }
-    if (has_existing_zero_wal) {
+    const auto files = new_wal->list_wal_files();
+    const bool history_present =
+        has_snapshot(data_dir) ||
+        std::any_of(files.begin(), files.end(), [](const auto &path) {
+          return std::filesystem::file_size(path) > 0;
+        });
+    if (!history_present && !files.empty()) {
       // 截断至零字节后重开：在放行业务前先完成活动 WAL 同步确认。
       std::string sync_err;
       if (!new_wal->repair_active_tail(&sync_err)) {
@@ -1576,17 +1498,15 @@ ShardedCache<K, V>::begin_recovery(RecoveryGuard &guard, std::string *error_out)
   }
 
   // 4. 进入实际恢复并创建 RAII 守卫。
-  const bool prev_req = recovery_required_.load(std::memory_order_acquire);
   recovering_.store(true, std::memory_order_release);
-  guard = RecoveryGuard(this, prev_req);
+  guard.owner_ = this;
   return RecoveryAdmissionStatus::kProceed;
 }
 
 template <typename K, typename V>
-void ShardedCache<K, V>::abort_recovery(bool prev_recovery_required) {
+void ShardedCache<K, V>::abort_recovery() {
   std::lock_guard<std::mutex> persistence_lock(persistence_mutex_);
   std::unique_lock<std::shared_mutex> consistency_lock(global_consistency_lock_);
-  recovery_required_.store(prev_recovery_required, std::memory_order_release);
   recovering_.store(false, std::memory_order_release);
 }
 
@@ -1595,7 +1515,7 @@ bool ShardedCache<K, V>::publish_recovered_state(
     const std::vector<std::pair<K, SnapshotRecord>> &records,
     uint64_t next_lsn,
     std::string *error_out,
-    RecoveryGuard *guard) {
+    RecoveryGuard &guard) {
   const size_t shard_count = shards_.size();
   const ttl::ClockSample sample = ttl::sample_clocks();
   std::vector<std::vector<std::pair<K, std::pair<V, ttl::ExpiryInfo>>>> per_shard(
@@ -1705,15 +1625,13 @@ bool ShardedCache<K, V>::publish_recovered_state(
   std::lock_guard<std::mutex> persistence_lock(persistence_mutex_);
   std::unique_lock<std::shared_mutex> consistency_lock(global_consistency_lock_);
 
-  if (guard != nullptr) {
-    if (!persistence_enabled_.load(std::memory_order_acquire) ||
-        !recovering_.load(std::memory_order_acquire) ||
-        has_accepted_mutation_.load(std::memory_order_acquire)) {
-      if (error_out) {
-        *error_out = "[Recovery] Session state changed before publish";
-      }
-      return false;
+  if (guard.owner_ != this || !persistence_enabled_.load(std::memory_order_acquire) ||
+      !recovering_.load(std::memory_order_acquire) ||
+      has_accepted_mutation_.load(std::memory_order_acquire)) {
+    if (error_out) {
+      *error_out = "[Recovery] Session state changed before publish";
     }
+    return false;
   }
 
   for (size_t i = 0; i < shard_count; ++i) {
@@ -1735,14 +1653,12 @@ bool ShardedCache<K, V>::publish_recovered_state(
       ann_any_enabled_.store(!ann_slots_.empty(), std::memory_order_release);
     }
   }
-  reset_lsn(next_lsn);
+  global_lsn_.store(next_lsn, std::memory_order_relaxed);
   recovery_required_.store(false, std::memory_order_release);
   recovered_in_session_ = true;
   recovering_.store(false, std::memory_order_release);
   note_mutation();
-  if (guard != nullptr) {
-    guard->disarm();
-  }
+  guard.owner_ = nullptr;
   return true;
 }
 

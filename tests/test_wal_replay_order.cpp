@@ -11,12 +11,16 @@
  * keeps the test deterministic.
  */
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <system_error>
+#include <thread>
+#include <vector>
 
 #include "core/sharded_cache.h"
 #include "persistence/checkpoint_manager.h"
@@ -494,11 +498,109 @@ void case_unrecoverable_corrupt_tail_reports_file_and_offset() {
   std::printf("case corrupt-tail-reports-info  ok\n");
 }
 
+void case_concurrent_lsn_allocation() {
+  Cache cache(16, 1);
+  CHECK(cache.current_lsn() == 0 && cache.next_lsn() == 1);
+  CHECK(cache.current_lsn() == 1 && cache.current_lsn() == 1);
+  constexpr size_t workers = 4, per_worker = 1024;
+  std::vector<uint64_t> numbers(workers * per_worker);
+  std::vector<std::thread> threads;
+  for (size_t t = 0; t < workers; ++t) {
+    threads.emplace_back([&, t] {
+      for (size_t i = 0; i < per_worker; ++i) {
+        numbers[t * per_worker + i] = cache.next_lsn();
+      }
+    });
+  }
+  for (auto &thread : threads) {
+    thread.join();
+  }
+  std::sort(numbers.begin(), numbers.end());
+  for (size_t i = 0; i < numbers.size(); ++i) {
+    CHECK(numbers[i] == i + 2);
+  }
+  CHECK(cache.current_lsn() == numbers.back());
+}
+
+void case_directory_and_lsn_boundaries() {
+  const auto dir = fresh_dir("wal_paths") + "/";
+  std::ofstream(dir + "wal_x.log").close();
+  std::ofstream(dir + "wal_9backup.log").close();
+  Cache cache(16, 1);
+  cache.enable_persistence(dir, 10000);
+  for (int i = 0; i < 10; ++i) {
+    cache.put("k" + std::to_string(i), i == 0 ? "" : "v");
+  }
+  // Shutdown must drain pending writes without waiting for the ten-second deadline.
+  const auto start = std::chrono::steady_clock::now();
+  cache.disable_persistence();
+  CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
+
+  minkv::db::WriteAheadLog wal(dir);
+  CHECK(wal.list_wal_files().size() == 1);
+  CHECK(wal.current_wal_path() == dir + "wal_1.log");
+  const auto scan = wal.scanFile(wal.current_wal_path());
+  CHECK(scan.status == minkv::db::WriteAheadLog::ParseStatus::kOk);
+  CHECK(scan.entries.size() == 10);
+  CHECK(scan.entries[0].op == LogEntry::PUT && scan.entries[0].key == "k0");
+  CHECK(scan.entries[0].value.empty() && scan.entries[0].lsn != 0);
+  std::vector<LogEntry> after;
+  CHECK(wal.read_after_snapshot_strict(scan.entries[4].lsn, after));
+  CHECK(after.size() == 5);
+  for (size_t i = 0; i < after.size(); ++i) {
+    CHECK(after[i].lsn == scan.entries[i + 5].lsn);
+  }
+  Cache reopened(16, 1);
+  reopened.enable_persistence(dir, 1);
+  recover(dir, reopened);
+  CHECK(reopened.size() == 10 && reopened.get("k0").value() == "");
+  reopened.disable_persistence();
+}
+
+void case_missing_active_wal() {
+  const auto dir = fresh_dir("missing_active");
+  append_record(LogEntry::PUT, "k", "value", 7);
+  write_wal(dir);
+  Cache cache(16, 1);
+  cache.enable_persistence(dir, 1);
+  Manager::CheckpointConfig config;
+  config.data_dir = dir;
+  Manager manager(&cache, config);
+  const auto active = dir + "/wal_1.log";
+  std::filesystem::rename(active, active + ".saved");
+  CHECK(!manager.recover_from_disk());
+  CHECK(cache.size() == 0 && cache.current_lsn() == 0);
+  bool rejected = false;
+  try {
+    cache.put("bad", "write");
+  } catch (const std::logic_error &) {
+    rejected = true;
+  }
+  CHECK(rejected);
+  // A malformed WAL entry must not be silently omitted from the file list.
+  std::filesystem::create_directory(active);
+  CHECK(!manager.recover_from_disk());
+  std::filesystem::rename(active, active + ".invalid");
+  std::filesystem::rename(active + ".saved", active);
+  const auto snapshots = dir + "/snapshots";
+  std::filesystem::rename(snapshots, snapshots + ".saved");
+  std::ofstream(snapshots).close();
+  CHECK(!manager.recover_from_disk());
+  std::filesystem::rename(snapshots, snapshots + ".invalid");
+  std::filesystem::rename(snapshots + ".saved", snapshots);
+  CHECK(manager.recover_from_disk());
+  CHECK(cache.get("k").value() == "value" && cache.current_lsn() == 7);
+  cache.disable_persistence();
+}
+
 } // namespace
 
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("=== WAL replay must follow LSN order ===\n");
+  case_concurrent_lsn_allocation();
+  case_directory_and_lsn_boundaries();
+  case_missing_active_wal();
   case_delete_supersedes_earlier_put();
   case_latest_write_wins();
   case_in_order_replay_unchanged();

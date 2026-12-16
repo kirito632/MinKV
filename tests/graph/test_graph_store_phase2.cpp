@@ -159,6 +159,9 @@ bool test_delete_node_cascades_adj() {
   // charlie 的入边邻接表中不再有 bob
   CHECK(!contains(gs.GetInNeighbors("charlie"), "bob"),
         "DeleteNode: bob removed from charlie's in-neighbors");
+  CHECK(!kv->get("adj:out:alice") && !kv->get("adj:in:charlie"),
+        "DeleteNode must not recreate empty adjacency keys");
+  CHECK(gs.VerifyDerivedState(), "DeleteNode leaves consistent derived state");
   PASS("DeleteNode cascades adjacency cleanup");
   return true;
 }
@@ -599,6 +602,8 @@ bool test_v5_shard_filtered_graph_maintenance() {
 
   gs.RebuildAdjacencyList();
   CHECK(gs.VerifyDerivedState(), "RebuildAdjacencyList restored consistency");
+  const std::vector<std::string> expected_out {target, p1};
+  CHECK(gs.GetOutNeighbors(target) == expected_out, "Rebuild preserves edge key order");
   CHECK(gs.context()->nodeCount() == 3 && gs.context()->edgeCount() == 5,
         "RebuildAdjacencyList preserved node/edge counts");
   CHECK(kv->get("user:k0").has_value() && !kv->vectorGet("vec:ext_0").empty(),

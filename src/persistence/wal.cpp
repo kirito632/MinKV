@@ -6,10 +6,12 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <stdexcept>
 
 #include "../base/async_logger.h"
 
@@ -25,12 +27,10 @@ bool WriteAheadLog::parse_wal_index(const std::string &filename, uint64_t &index
       filename.substr(filename.size() - 4) != ".log") {
     return false;
   }
-  try {
-    index = std::stoull(filename.substr(4, filename.size() - 8));
-    return true;
-  } catch (...) {
-    return false;
-  }
+  const char *first = filename.data() + 4;
+  const char *last = filename.data() + filename.size() - 4;
+  const auto parsed = std::from_chars(first, last, index);
+  return parsed.ec == std::errc {} && parsed.ptr == last;
 }
 
 uint32_t LogEntry::compute_checksum() const {
@@ -64,7 +64,8 @@ WriteAheadLog::WriteAheadLog(const std::string &data_dir) : data_dir_(data_dir) 
   }
 
   wal_file_index_ = (max_index == 0) ? 1 : max_index;
-  wal_file_ = data_dir_ + "/" + wal_filename_for_index(wal_file_index_);
+  wal_file_ = (std::filesystem::path(data_dir_) / wal_filename_for_index(wal_file_index_))
+                  .string();
 }
 
 WriteAheadLog::WalScanResult WriteAheadLog::scanFile(const std::string &filepath) const {
@@ -313,7 +314,8 @@ bool WriteAheadLog::repair_active_tail(std::string *error_out) {
 
 bool WriteAheadLog::read_after_snapshot_strict(uint64_t snapshot_lsn,
                                                std::vector<LogEntry> &out_entries,
-                                               std::string *error_out) {
+                                               std::string *error_out,
+                                               bool require_active) {
   out_entries.clear();
   std::vector<std::string> files;
   if (!list_wal_files_checked(files, error_out)) {
@@ -324,7 +326,10 @@ bool WriteAheadLog::read_after_snapshot_strict(uint64_t snapshot_lsn,
   }
   // 成功枚举且无 WAL 文件（空目录或纯快照目录）：跳过 WAL 同步，不创建占位文件。
   if (files.empty()) {
-    return true;
+    if (require_active && error_out) {
+      *error_out = "[WAL] missing active WAL: " + current_wal_path();
+    }
+    return !require_active;
   }
 
   const std::string active_path = current_wal_path();
@@ -396,9 +401,19 @@ std::vector<LogEntry> WriteAheadLog::read_file(const std::string &filepath,
 
 size_t WriteAheadLog::get_log_size() const {
   size_t total_size = 0;
-  for (const auto &path : list_wal_files()) {
+  // Size is advisory. An enumeration failure must not terminate the checkpoint worker.
+  std::vector<std::string> files;
+  std::string error;
+  if (!list_wal_files_checked(files, &error)) {
+    LOG_ERROR << error;
+    return 0;
+  }
+  for (const auto &path : files) {
     std::error_code ec;
-    total_size += std::filesystem::file_size(path, ec);
+    const auto size = std::filesystem::file_size(path, ec);
+    if (!ec) {
+      total_size += size;
+    }
   }
   return total_size;
 }
@@ -410,7 +425,8 @@ std::string WriteAheadLog::current_wal_path() const {
 
 std::string WriteAheadLog::nextWalPath() const {
   std::lock_guard<std::mutex> lock(wal_state_mutex_);
-  return data_dir_ + "/" + wal_filename_for_index(wal_file_index_ + 1);
+  return (std::filesystem::path(data_dir_) / wal_filename_for_index(wal_file_index_ + 1))
+      .string();
 }
 
 void WriteAheadLog::commit_rotation(const std::string &new_wal_path) {
@@ -455,22 +471,25 @@ bool WriteAheadLog::list_wal_files_checked(std::vector<std::string> &files,
     }
     return false;
   }
-  for (; it != std::filesystem::directory_iterator(); it.increment(ec)) {
+  while (it != std::filesystem::directory_iterator()) {
+    uint64_t index = 0;
+    if (parse_wal_index(it->path().filename().string(), index)) {
+      if (!it->is_regular_file(ec) || ec) {
+        if (error_out) {
+          *error_out = "[WAL] cannot inspect WAL file " + it->path().string() +
+                       (ec ? ": " + ec.message() : ": not a regular file");
+        }
+        return false;
+      }
+      indexed.emplace_back(index, it->path().string());
+    }
+    // A failed increment can also reach end, so inspect ec before the next test.
+    it.increment(ec);
     if (ec) {
       if (error_out) {
-        *error_out =
-            "[WAL] failed while enumerating data_dir " + data_dir_ + ": " + ec.message();
+        *error_out = "[WAL] failed while enumerating " + data_dir_ + ": " + ec.message();
       }
       return false;
-    }
-    std::error_code entry_ec;
-    if (!it->is_regular_file(entry_ec) || entry_ec) {
-      continue;
-    }
-    uint64_t index = 0;
-    auto filename = it->path().filename().string();
-    if (parse_wal_index(filename, index)) {
-      indexed.emplace_back(index, it->path().string());
     }
   }
 
@@ -487,7 +506,10 @@ bool WriteAheadLog::list_wal_files_checked(std::vector<std::string> &files,
 
 std::vector<std::string> WriteAheadLog::list_wal_files() const {
   std::vector<std::string> files;
-  (void)list_wal_files_checked(files, nullptr);
+  std::string error;
+  if (!list_wal_files_checked(files, &error)) {
+    throw std::runtime_error(error);
+  }
   return files;
 }
 

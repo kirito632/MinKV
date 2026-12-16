@@ -312,7 +312,13 @@ bool test_fast_wakeup_and_thread_join() {
     auto start = std::chrono::steady_clock::now();
     {
       ExpirationManager mgr(noop, 4, 5000ms, 10);
-      std::this_thread::sleep_for(50ms);
+      while (mgr.getStats().total_checks == 0 &&
+             std::chrono::steady_clock::now() - start < 1s) {
+        std::this_thread::yield();
+      }
+      const auto stats = mgr.getStats();
+      TEST_ASSERT(stats.total_checks == 1, "First check should complete");
+      TEST_ASSERT(stats.avg_check_time < 1000ms, "Check time excludes idle interval");
     }
     auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - start);
