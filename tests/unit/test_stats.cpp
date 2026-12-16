@@ -1,3 +1,4 @@
+#include <cassert>
 #include <iomanip>
 #include <iostream>
 #include <random>
@@ -5,8 +6,8 @@
 #include <thread>
 #include <vector>
 
-#include "../../db/lru_cache.h"
-#include "../../db/sharded_cache.h"
+#include "core/lru_cache.h"
+#include "core/sharded_cache.h"
 
 using namespace minkv::db;
 
@@ -60,7 +61,12 @@ void test_basic_stats() {
   cache.get("key_not_exist");  // 未命中
   cache.get("key_not_exist2"); // 未命中
 
-  print_stats("LruCache 基础统计", cache.getStats());
+  auto st = cache.getStats();
+  assert(st.puts == 3);
+  assert(st.hits == 2);
+  assert(st.misses == 2);
+  assert(st.current_size == 3);
+  print_stats("LruCache 基础统计", st);
 }
 
 // 测试 2：淘汰统计
@@ -83,7 +89,12 @@ void test_eviction_stats() {
   cache.get(4); // 命中
   cache.get(5); // 命中
 
-  print_stats("LruCache 淘汰统计", cache.getStats());
+  auto st = cache.getStats();
+  assert(st.puts == 5);
+  assert(st.evictions == 2);
+  assert(st.hits == 3);
+  assert(st.misses == 2);
+  print_stats("LruCache 淘汰统计", st);
 }
 
 // 测试 3：TTL 过期统计
@@ -109,7 +120,11 @@ void test_ttl_stats() {
   cache.get("temp2"); // 未命中（已过期）
   cache.get("perm");  // 命中
 
-  print_stats("LruCache TTL 过期统计", cache.getStats());
+  auto st = cache.getStats();
+  assert(st.expired == 2);
+  assert(st.hits == 3);
+  assert(st.misses == 2);
+  print_stats("LruCache TTL 过期统计", st);
 }
 
 // 测试 4：分片缓存统计
@@ -134,7 +149,11 @@ void test_sharded_stats() {
     cache.get("key_" + std::to_string(i));
   }
 
-  print_stats("ShardedCache 统计（4 分片）", cache.getStats());
+  auto st = cache.getStats();
+  assert(st.puts == 200);
+  assert(st.hits == 100);
+  assert(st.misses == 50);
+  print_stats("ShardedCache 统计（4 分片）", st);
 }
 
 // 测试 5：高并发统计
@@ -196,6 +215,8 @@ void test_reset_stats() {
 
   std::cout << "重置后：\n";
   auto stats_after = cache.getStats();
+  assert(stats_after.hits == 0 && stats_after.misses == 0 && stats_after.puts == 0);
+  assert(stats_after.current_size == 10);
   std::cout << "  命中: " << stats_after.hits << ", 未命中: " << stats_after.misses
             << "\n";
   std::cout << "  缓存大小: " << stats_after.current_size << " (数据未被清除)\n";

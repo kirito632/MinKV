@@ -1,162 +1,216 @@
+#include <cassert>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
 #include "base/async_logger.h"
+#include "core/sharded_cache.h"
+#include "test_temp_dir.h"
 
 using namespace minkv::base;
 
-void test_basic_logging() {
-  std::cout << "=== 基础日志测试 ===" << std::endl;
+namespace {
 
-  LOG_INFO << "MinKV 异步日志系统启动";
-  LOG_DEBUG << "这是调试信息，默认不会显示";
-  LOG_WARN << "这是警告信息";
-  LOG_ERROR << "这是错误信息";
-
-  // 测试不同数据类型
-  int count = 42;
-  double pi = 3.14159;
-  std::string name = "MinKV";
-
-  LOG_INFO << "测试数据类型: count=" << count << ", pi=" << pi << ", name=" << name;
-
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  std::cout << "基础日志测试完成" << std::endl;
+std::string read_file_all(const std::string &path) {
+  std::ifstream in(path, std::ios::binary);
+  assert(in.is_open() && "expected log file to exist");
+  return std::string((std::istreambuf_iterator<char>(in)),
+                     std::istreambuf_iterator<char>());
 }
 
-void test_concurrent_logging() {
-  std::cout << "=== 并发日志测试 ===" << std::endl;
+size_t count_occurrences(const std::string &haystack, const std::string &needle) {
+  size_t count = 0;
+  size_t pos = 0;
+  while ((pos = haystack.find(needle, pos)) != std::string::npos) {
+    ++count;
+    pos += needle.size();
+  }
+  return count;
+}
 
+void test_disabled_memory_and_unified_error_sink() {
+  std::cout << "=== 1. 未启用异步日志内存占用与统一错误输出测试 ===" << std::endl;
+
+  assert(!AsyncLogger::isFileLoggingEnabled());
+  assert(AsyncLogger::globalAllocatedBufferBytes() == 0);
+
+  // 未启用文件日志时构造 ShardedCache（内部会启动 ExpirationManager 并发出 LOG_INFO），
+  // 不应分配 4MB 异步缓冲区或启动全局日志线程。
+  {
+    minkv::db::ShardedCache<std::string, std::string> cache(64, 4);
+    cache.put("k1", "v1");
+    assert(cache.get("k1").value() == "v1");
+  }
+  assert(!AsyncLogger::isFileLoggingEnabled());
+  assert(AsyncLogger::globalAllocatedBufferBytes() == 0);
+
+  // 验证统一核心错误通道：注册自定义 sink 捕获 LOG_ERROR / LOG_WARN，
+  // 确认不会触发异步文件日志缓冲区分配。
+  std::mutex sink_mu;
+  std::vector<std::pair<LogLevel, std::string>> captured;
+  AsyncLogger::setCustomSink([&](LogLevel lvl, const std::string &line) {
+    std::lock_guard<std::mutex> lock(sink_mu);
+    captured.emplace_back(lvl, line);
+  });
+
+  LOG_WARN << "unified-warn-probe";
+  LOG_ERROR << "unified-error-probe";
+
+  // 触发真实持久化错误路径（读取不存在的 WAL 文件），确认核心错误经由统一通道输出。
+  {
+    minkv_test::ScopedTempDir tmp("async_logger_unified_err");
+    minkv::db::WriteAheadLog wal(tmp.path(), 1000, false);
+    auto scan = wal.scanFile(tmp.child("nonexistent_wal.log"));
+    assert(scan.status == minkv::db::WriteAheadLog::ParseStatus::kIoError);
+  }
+
+  AsyncLogger::setCustomSink(nullptr);
+
+  assert(!AsyncLogger::isFileLoggingEnabled());
+  assert(AsyncLogger::globalAllocatedBufferBytes() == 0);
+
+  bool saw_warn = false;
+  bool saw_err = false;
+  bool saw_wal_err = false;
+  for (const auto &[lvl, line] : captured) {
+    if (lvl == LogLevel::WARN && line.find("unified-warn-probe") != std::string::npos) {
+      saw_warn = true;
+    }
+    if (lvl == LogLevel::ERROR && line.find("unified-error-probe") != std::string::npos) {
+      saw_err = true;
+    }
+    if (lvl == LogLevel::ERROR && line.find("[WAL] cannot open") != std::string::npos) {
+      saw_wal_err = true;
+    }
+  }
+  assert(saw_warn);
+  assert(saw_err);
+  assert(saw_wal_err);
+
+  std::cout << "  PASS: disabled buffer bytes=0, unified core error sink verified"
+            << std::endl;
+}
+
+void test_direct_logger_lifecycle_and_shutdown_flush() {
+  std::cout << "=== 2. 独立 AsyncLogger 延迟分配、flush 与退出刷盘测试 ===" << std::endl;
+
+  minkv_test::ScopedTempDir tmp("async_logger_lifecycle");
+  const std::string base = tmp.child("direct");
+  const std::string log_path = base + ".log";
+
+  AsyncLogger logger(base);
+  // 构造后未 start 时占 0 字节
+  assert(logger.allocatedBufferBytes() == 0);
+
+  logger.start();
+  logger.start(); // 重复 start 安全
+  assert(logger.allocatedBufferBytes() >= 2 * sizeof(FixedBuffer));
+
+  // 同步 flush() 语义：写入后立即 flush，无需 sleep 即可在文件中观测到
+  const std::string first_line = "flush-probe-line\n";
+  logger.append(first_line.data(), first_line.size());
+  logger.flush();
+  assert(read_file_all(log_path).find("flush-probe-line") != std::string::npos);
+
+  // 紧接写入后立刻 stop()（不 sleep），验证退出前完整排空 currentBuffer_ 与 buffers_
+  const int shutdown_lines = 250;
+  for (int i = 0; i < shutdown_lines; ++i) {
+    std::string line = "shutdown-drain-" + std::to_string(i) + "\n";
+    logger.append(line.data(), line.size());
+  }
+  logger.stop();
+  logger.stop(); // 重复 stop 安全
+
+  // 停止后释放全部缓冲区
+  assert(logger.allocatedBufferBytes() == 0);
+
+  std::string content = read_file_all(log_path);
+  assert(count_occurrences(content, "shutdown-drain-") ==
+         static_cast<size_t>(shutdown_lines));
+  assert(content.find("shutdown-drain-0\n") != std::string::npos);
+  assert(content.find("shutdown-drain-249\n") != std::string::npos);
+
+  // 再次 start -> append -> stop，确认重复启停不丢日志且释放缓冲
+  logger.start();
+  const std::string second_cycle = "second-cycle-line\n";
+  logger.append(second_cycle.data(), second_cycle.size());
+  logger.stop();
+  assert(logger.allocatedBufferBytes() == 0);
+  assert(read_file_all(log_path).find("second-cycle-line") != std::string::npos);
+
+  std::cout << "  PASS: lazy alloc, flush(), immediate shutdown drain, repeat start/stop"
+            << std::endl;
+}
+
+void test_global_file_logging_levels_and_concurrency() {
+  std::cout << "=== 3. 全局异步文件日志级别与多线程并发刷盘测试 ===" << std::endl;
+
+  minkv_test::ScopedTempDir tmp("async_logger_global");
+  const std::string base = tmp.child("minkv_global");
+  const std::string log_path = base + ".log";
+
+  AsyncLogger::enableFileLogging(base);
+  assert(AsyncLogger::isFileLoggingEnabled());
+  assert(AsyncLogger::globalAllocatedBufferBytes() >= 2 * sizeof(FixedBuffer));
+
+  // 日志级别过滤
+  AsyncLogger::setLogLevel(LogLevel::DEBUG);
+  LOG_DEBUG << "level-debug-visible";
+  LOG_INFO << "level-info-visible";
+
+  AsyncLogger::setLogLevel(LogLevel::ERROR);
+  LOG_INFO << "level-info-filtered";
+  LOG_WARN << "level-warn-filtered";
+  LOG_ERROR << "level-error-visible";
+
+  AsyncLogger::setLogLevel(LogLevel::INFO);
+  LOG_INFO << "level-info-restored";
+
+  // 并发写入
   const int thread_count = 4;
   const int logs_per_thread = 1000;
-
   std::vector<std::thread> threads;
-
-  auto start_time = std::chrono::high_resolution_clock::now();
-
   for (int i = 0; i < thread_count; ++i) {
     threads.emplace_back([i, logs_per_thread]() {
       for (int j = 0; j < logs_per_thread; ++j) {
-        LOG_INFO << "Thread-" << i << " Log-" << j << " 测试并发写入性能";
+        LOG_INFO << "CONC_LOG thread=" << i << " seq=" << j;
       }
     });
   }
-
   for (auto &t : threads) {
     t.join();
   }
 
-  auto end_time = std::chrono::high_resolution_clock::now();
-  auto duration =
-      std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
+  // 立即禁用文件日志（不 sleep）：必须排空所有 4000 条并发日志并释放全部缓冲区
+  AsyncLogger::disableFileLogging();
+  assert(!AsyncLogger::isFileLoggingEnabled());
+  assert(AsyncLogger::globalAllocatedBufferBytes() == 0);
 
-  int total_logs = thread_count * logs_per_thread;
-  double qps = (double)total_logs / duration.count() * 1000;
+  const std::string content = read_file_all(log_path);
+  assert(content.find("level-debug-visible") != std::string::npos);
+  assert(content.find("level-info-visible") != std::string::npos);
+  assert(content.find("level-info-filtered") == std::string::npos);
+  assert(content.find("level-warn-filtered") == std::string::npos);
+  assert(content.find("level-error-visible") != std::string::npos);
+  assert(content.find("level-info-restored") != std::string::npos);
+  assert(count_occurrences(content, "CONC_LOG ") ==
+         static_cast<size_t>(thread_count * logs_per_thread));
 
-  std::cout << "并发测试完成:" << std::endl;
-  std::cout << "  线程数: " << thread_count << std::endl;
-  std::cout << "  总日志数: " << total_logs << std::endl;
-  std::cout << "  耗时: " << duration.count() << "ms" << std::endl;
-  std::cout << "  QPS: " << static_cast<int>(qps) << std::endl;
+  std::cout << "  PASS: levels, 4000 concurrent logs flushed on disable, buffer bytes=0"
+            << std::endl;
 }
 
-void test_log_levels() {
-  std::cout << "=== 日志级别测试 ===" << std::endl;
-
-  // 设置为DEBUG级别
-  AsyncLogger::setLogLevel(LogLevel::DEBUG);
-  LOG_DEBUG << "现在可以看到DEBUG信息了";
-  LOG_INFO << "INFO级别信息";
-
-  // 设置为ERROR级别
-  AsyncLogger::setLogLevel(LogLevel::ERROR);
-  LOG_INFO << "这条INFO不会显示";
-  LOG_WARN << "这条WARN不会显示";
-  LOG_ERROR << "只有ERROR及以上才显示";
-
-  // 恢复INFO级别
-  AsyncLogger::setLogLevel(LogLevel::INFO);
-  LOG_INFO << "恢复INFO级别";
-
-  std::cout << "日志级别测试完成" << std::endl;
-}
-
-void test_repeated_start_stop() {
-  std::cout << "=== 重复启动/停止测试 ===" << std::endl;
-
-  AsyncLogger logger("/tmp/minkv_async_logger_repeat_start");
-  logger.start();
-  logger.start();
-
-  const char message[] = "repeated start should not terminate\n";
-  logger.append(message, sizeof(message) - 1);
-
-  logger.stop();
-  logger.stop();
-
-  logger.start();
-  logger.start();
-  logger.stop();
-
-  std::cout << "重复启动/停止测试完成" << std::endl;
-}
-
-void test_performance_comparison() {
-  std::cout << "=== 性能对比测试 ===" << std::endl;
-
-  const int test_count = 10000;
-
-  // 测试cout性能
-  auto start_time = std::chrono::high_resolution_clock::now();
-  for (int i = 0; i < test_count; ++i) {
-    // std::cout << "cout test " << i << std::endl;  // 注释掉避免输出太多
-  }
-  auto cout_time = std::chrono::high_resolution_clock::now();
-
-  // 测试异步日志性能
-  for (int i = 0; i < test_count; ++i) {
-    LOG_INFO << "async log test " << i;
-  }
-  auto async_time = std::chrono::high_resolution_clock::now();
-
-  auto cout_duration =
-      std::chrono::duration_cast<std::chrono::microseconds>(cout_time - start_time);
-  auto async_duration =
-      std::chrono::duration_cast<std::chrono::microseconds>(async_time - cout_time);
-
-  std::cout << "性能对比结果:" << std::endl;
-  std::cout << "  cout耗时: " << cout_duration.count() << "μs" << std::endl;
-  std::cout << "  异步日志耗时: " << async_duration.count() << "μs" << std::endl;
-  std::cout << "  性能提升: " << (double)cout_duration.count() / async_duration.count()
-            << "x" << std::endl;
-}
+} // namespace
 
 int main() {
-  std::cout << "MinKV 异步日志系统测试开始" << std::endl;
-  std::cout << "日志文件: minkv.log" << std::endl;
-  std::cout << std::endl;
-
-  test_basic_logging();
-  std::cout << std::endl;
-
-  test_log_levels();
-  std::cout << std::endl;
-
-  test_concurrent_logging();
-  std::cout << std::endl;
-
-  test_repeated_start_stop();
-  std::cout << std::endl;
-
-  test_performance_comparison();
-  std::cout << std::endl;
-
-  // 等待日志写入完成
-  std::this_thread::sleep_for(std::chrono::seconds(1));
-
-  std::cout << "所有测试完成！请查看 minkv.log 文件" << std::endl;
-
+  test_disabled_memory_and_unified_error_sink();
+  test_direct_logger_lifecycle_and_shutdown_flush();
+  test_global_file_logging_levels_and_concurrency();
+  std::cout << "All AsyncLogger & unified logging tests passed!" << std::endl;
   return 0;
 }

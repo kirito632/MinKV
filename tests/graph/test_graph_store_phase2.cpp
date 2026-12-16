@@ -334,15 +334,16 @@ bool test_graphrag_ordering_missing_nodes_and_ann() {
           "hop_depth=0 skips missing seed");
   }
 
-  // Part 2: Cosine-HNSW ANN path preserves deterministic result ordering.
+  // Part 2: Cosine-HNSW ANN path owned by GraphStore preserves deterministic ordering.
   {
     auto kv = make_kv();
+    GraphStore parallel_gs(kv, 2);
     GraphKVStore::AnnConfig ann_config;
     ann_config.dim = 8;
     ann_config.ef_search = 32;
-    CHECK(kv->enable_ann_index(ann_config), "Enable cosine ANN index for ordering test");
+    CHECK(parallel_gs.EnableVectorIndex(ann_config),
+          "Enable graph-owned cosine ANN index for ordering test");
 
-    GraphStore parallel_gs(kv, 2);
     for (const auto &id :
          {"seed_high", "seed_low", "seed_y", "a", "z", "shared", "far"}) {
       parallel_gs.AddNode({id, "{}"});
@@ -358,7 +359,7 @@ bool test_graphrag_ordering_missing_nodes_and_ann() {
 
     const std::vector<float> qx = {1.0f, 0, 0, 0, 0, 0, 0, 0};
     const std::vector<float> qy = {0, 1.0f, 0, 0, 0, 0, 0, 0};
-    auto ann_hits = kv->vectorSearchGraph(qx, 2);
+    auto ann_hits = parallel_gs.SearchSimilarNodesAnn(qx, 2);
     CHECK(ann_hits.has_value() && ann_hits->size() == 2,
           "ANN fast path is active for GraphStore vector search");
 
