@@ -118,6 +118,63 @@ int main() {
   assert(cleanup_raii_elapsed < std::chrono::milliseconds(1000));
   std::cout << "[Pass] Cleanup thread stops automatically on destruction" << std::endl;
 
+  // Test 10: ThreadSafe=true concurrent reads/writes/stats/cleanup safety
+  {
+    minkv::db::LruCache<int, int, true> ts_cache(64);
+    ts_cache.start_cleanup_thread(5);
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t) {
+      workers.emplace_back([&ts_cache, t]() {
+        for (int i = 0; i < 200; ++i) {
+          int k = (t * 31 + i) % 96;
+          ts_cache.put(k, k * 3, (i % 7 == 0) ? 5 : 0);
+          (void)ts_cache.get(k);
+          if (i % 19 == 0) {
+            (void)ts_cache.remove(k);
+          }
+        }
+      });
+    }
+    for (auto &w : workers) {
+      w.join();
+    }
+    auto st = ts_cache.getStats();
+    assert(st.puts == 800);
+    assert(st.hits + st.misses == 800);
+    assert(st.current_size <= 64);
+    ts_cache.stop_cleanup_thread();
+    std::cout << "[Pass] ThreadSafe=true concurrent ops, stats, and cleanup thread"
+              << std::endl;
+  }
+
+  // Test 11: ThreadSafe=false omits cleanup thread state & rejects start_cleanup_thread
+  {
+    static_assert(sizeof(minkv::db::LruCache<std::string, std::string, false>) <
+                      sizeof(minkv::db::LruCache<std::string, std::string, true>),
+                  "Non-thread-safe LruCache should omit mutex and cleanup thread state");
+    minkv::db::LruCache<std::string, std::string, false> raw_cache(4);
+    raw_cache.put("a", "1");
+    raw_cache.put("b", "2");
+    assert(raw_cache.get("a").value() == "1");
+    assert(!raw_cache.get("missing").has_value());
+    auto st = raw_cache.getStats();
+    assert(st.puts == 2);
+    assert(st.hits == 1);
+    assert(st.misses == 1);
+    assert(st.peak_size == 2);
+
+    bool threw = false;
+    try {
+      raw_cache.start_cleanup_thread(100);
+    } catch (const std::logic_error &) {
+      threw = true;
+    }
+    assert(threw);
+    raw_cache.stop_cleanup_thread(); // safe no-op
+    std::cout << "[Pass] ThreadSafe=false omits cleanup thread state and preserves stats"
+              << std::endl;
+  }
+
   std::cout << "All tests passed!" << std::endl;
   return 0;
 }

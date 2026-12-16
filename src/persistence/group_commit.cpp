@@ -1,484 +1,612 @@
 #include "group_commit.h"
 
-#include <future>
-#include <iomanip>
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <filesystem>
 #include <iostream>
-#include <mutex>
+#include <stdexcept>
+#include <utility>
+
+#include "../base/async_logger.h"
 
 namespace minkv {
-
-#ifdef GCM_LATENCY_TRACE
-namespace {
-// 保护验证日志 stdout 输出的互斥锁，防止多线程日志交错
-std::mutex g_validate_log_mutex;
-
-// ==== 延迟追踪统计（thread_local 累积报告） ====
-struct GcmLatencyTrace {
-  // commitAsync: 等待 mutex_ 的时间
-  uint64_t commit_async_lock_wait_ns_sum = 0;
-  uint64_t commit_async_lock_wait_count = 0;
-  uint64_t commit_async_lock_wait_max_ns = 0;
-
-  // processBatch: append + sync 耗时
-  uint64_t batch_append_ns_sum = 0;
-  uint64_t batch_sync_ns_sum = 0;
-  uint64_t batch_count = 0;
-  uint64_t batch_requests_sum = 0;
-  uint64_t batch_bytes_sum = 0;
-
-  // syncThreadFunc: 从 wait_for 返回到锁释放的总耗时
-  uint64_t sync_cycle_ns_sum = 0;
-  uint64_t sync_cycle_count = 0;
-};
-
-thread_local GcmLatencyTrace tls_trace;
-
-// 每 N 次采样输出一次汇总
-constexpr uint64_t TRACE_REPORT_INTERVAL = 100;
-
-void report_trace_if_needed(const char *label) {
-  auto &t = tls_trace;
-  if (t.batch_count >= TRACE_REPORT_INTERVAL) {
-    std::lock_guard<std::mutex> cout_lock(g_validate_log_mutex);
-    auto avg_lock_wait =
-        t.commit_async_lock_wait_count
-            ? (t.commit_async_lock_wait_ns_sum / t.commit_async_lock_wait_count)
-            : 0;
-    auto avg_append = t.batch_count ? (t.batch_append_ns_sum / t.batch_count) : 0;
-    auto avg_sync = t.batch_count ? (t.batch_sync_ns_sum / t.batch_count) : 0;
-    auto avg_cycle = t.sync_cycle_count ? (t.sync_cycle_ns_sum / t.sync_cycle_count) : 0;
-    auto avg_batch_reqs = t.batch_count ? (t.batch_requests_sum / t.batch_count) : 0;
-    auto avg_batch_bytes = t.batch_count ? (t.batch_bytes_sum / t.batch_count) : 0;
-
-    std::cout << "[GCM-TRACE][" << label << "] " << "lock_wait_avg=" << avg_lock_wait
-              << "ns" << ", lock_wait_max=" << t.commit_async_lock_wait_max_ns << "ns"
-              << ", lock_wait_cnt=" << t.commit_async_lock_wait_count
-              << ", append_avg=" << avg_append << "ns" << ", sync_avg=" << avg_sync
-              << "ns" << ", cycle_avg=" << avg_cycle << "ns"
-              << ", batch_reqs_avg=" << avg_batch_reqs
-              << ", batch_bytes_avg=" << avg_batch_bytes << std::endl;
-    // 重置
-    t = GcmLatencyTrace {};
-  }
-}
-} // namespace
-#endif
-
 namespace base {
 
-GroupCommitManager::GroupCommitManager(const std::string &filename,
+GroupCommitManager::GroupCommitManager(const std::string& filename,
                                        size_t batchSize,
                                        std::chrono::milliseconds syncInterval)
     : batchSize_(batchSize),
       syncInterval_(syncInterval),
-      running_(false),
+      accepting_(false),
+      stopping_(false),
+      workerRunning_(false),
+      workerReady_(false),
+      failed_(false),
+      enqueuedSeq_(0),
+      durableSeq_(0),
+      completedSeq_(0),
+      requestedDurableSeq_(0),
+      currentBatchSize_(0),
+      pendingRotations_(0),
+      hasBatchDeadline_(false),
       totalCommits_(0),
       totalBatches_(0),
-      totalBytes_(0),
-      currentBatchSize_(0) {
+      totalBytes_(0) {
   try {
-    // 创建高性能文件写入器，封装 open/write/fsync 系统调用
-    // AppendFile 使用 O_APPEND 模式，确保多进程写入的原子性
     file_ = std::make_unique<AppendFile>(filename);
-
-    // 记录初始时间，用于计算批次间隔和性能统计
-    lastSyncTime_ = std::chrono::steady_clock::now();
-    batchStartTime_ = lastSyncTime_;
-  } catch (const std::exception &e) {
-    // 构造失败时抛出明确的错误信息，避免资源泄漏
+  } catch (const std::exception& e) {
     throw std::runtime_error("Failed to create GroupCommitManager: " +
                              std::string(e.what()));
   }
 }
 
 GroupCommitManager::~GroupCommitManager() {
-  // 析构时确保后台线程正确停止，避免数据丢失和资源泄漏
-  stop();
+  try {
+    stop();
+  } catch (...) {
+  }
 }
 
 void GroupCommitManager::start() {
   std::lock_guard<std::mutex> lifecycle_lock(lifecycleMutex_);
 
-  if (running_.load(std::memory_order_acquire)) {
-    return;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (failed_) {
+      throw std::runtime_error("GroupCommitManager failed: " + lastError_);
+    }
+    if (workerRunning_) {
+      return;
+    }
+    stopping_ = false;
+    accepting_ = true;
+    workerRunning_ = true;
+    workerReady_ = false;
   }
 
   if (syncThread_.joinable()) {
     syncThread_.join();
   }
 
-  running_.store(true, std::memory_order_release);
-
   try {
     syncThread_ = std::thread(&GroupCommitManager::syncThreadFunc, this);
   } catch (...) {
-    running_.store(false, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(mutex_);
+    accepting_ = false;
+    stopping_ = false;
+    workerRunning_ = false;
+    workerReady_ = false;
     throw;
   }
+
+  std::unique_lock<std::mutex> lock(mutex_);
+  readyCond_.wait(lock, [this] { return workerReady_ || !workerRunning_; });
 }
 
 void GroupCommitManager::stop() {
   std::lock_guard<std::mutex> lifecycle_lock(lifecycleMutex_);
 
-  bool was_running = running_.exchange(false, std::memory_order_acq_rel);
-  if (!was_running && !syncThread_.joinable()) {
-    return;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (isOnWriterThreadLocked()) {
+      throw std::logic_error("GroupCommitManager: cannot stop from writer thread");
+    }
+    accepting_ = false;
+    stopping_ = true;
+    cond_.notify_all();
   }
 
-  // 唤醒所有等待的线程，确保后台线程能及时响应停止信号
-  cond_.notify_all();
-
-  // 等待后台线程完成所有工作后再退出，避免数据丢失
   if (syncThread_.joinable()) {
     syncThread_.join();
   }
 
-  // 处理剩余的请求，确保所有提交的数据都被写入磁盘
-  flush();
+  std::lock_guard<std::mutex> lock(mutex_);
+  workerRunning_ = false;
+  workerReady_ = false;
+  workerThreadId_ = std::thread::id();
+  durableCond_.notify_all();
+  if (failed_) {
+    throw std::runtime_error("GroupCommitManager failed: " + lastError_);
+  }
 }
 
 bool GroupCommitManager::commitAsync(std::string data, CommitCallback callback) {
-  // 如果管理器已停止，立即调用回调通知失败，避免阻塞
-  if (!running_.load(std::memory_order_acquire)) {
-    if (callback) {
-      callback(false);
-    }
-    return false;
-  }
-
   bool accepted = false;
   {
-#ifdef GCM_LATENCY_TRACE
-    // 测量等待 mutex_ 的时间
-    auto lock_start = std::chrono::steady_clock::now();
-#endif
     std::lock_guard<std::mutex> lock(mutex_);
-#ifdef GCM_LATENCY_TRACE
-    auto lock_end = std::chrono::steady_clock::now();
-    uint64_t lock_wait_ns =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(lock_end - lock_start)
-            .count();
-    auto &t = tls_trace;
-    t.commit_async_lock_wait_ns_sum += lock_wait_ns;
-    t.commit_async_lock_wait_count++;
-    if (lock_wait_ns > t.commit_async_lock_wait_max_ns) {
-      t.commit_async_lock_wait_max_ns = lock_wait_ns;
-    }
-#endif
+    if (accepting_ && !failed_) {
+      const size_t data_size = data.size();
+      const bool was_empty = pendingRequests_.empty();
+      const size_t prev_batch_size = currentBatchSize_;
+      const QueueSequence seq = enqueuedSeq_ + 1;
 
-    if (running_.load(std::memory_order_acquire)) {
-      // 将请求加入队列，使用 move 语义避免二次拷贝
-      // by value 参数 + std::move = 调用方 move 一次，入队 move 一次 = 零额外拷贝
-      // 必须在 std::move(data) 之前保存 size，因为 move 后 data.size() 未定义
-      size_t data_size = data.size();
-      bool was_empty = pendingRequests_.empty();
-      pendingRequests_.emplace(std::move(data), std::move(callback));
-
-      // 累积当前批次的数据大小，用于触发条件判断
-      // 使用预先保存的 size（std::move 后 data 为空）
+      pendingRequests_.emplace(std::move(data), std::move(callback), seq);
+      enqueuedSeq_ = seq;
       currentBatchSize_ += data_size;
-      accepted = true;
 
-      // CRITICAL: Only notify on empty→non-empty transition.
       if (was_empty) {
+        batchDeadline_ = std::chrono::steady_clock::now() + syncInterval_;
+        hasBatchDeadline_ = true;
+      }
+
+      if (was_empty ||
+          (prev_batch_size < batchSize_ && currentBatchSize_ >= batchSize_) ||
+          syncInterval_ <= std::chrono::milliseconds(0)) {
         cond_.notify_one();
       }
+      accepted = true;
     }
   }
 
   if (!accepted) {
-    if (callback) {
-      callback(false);
-    }
+    invokeCallbackSafely(callback, false);
     return false;
   }
 
   return true;
 }
 
-bool GroupCommitManager::commitSync(const std::string &data) {
-  // 如果管理器已停止，立即返回失败
-  if (!running_) {
+bool GroupCommitManager::commitSync(const std::string& data) {
+  std::unique_lock<std::mutex> lock(mutex_);
+  if (isOnWriterThreadLocked()) {
+    throw std::logic_error("GroupCommitManager: cannot call commitSync on writer thread");
+  }
+  if (!accepting_ || failed_) {
     return false;
   }
 
-  // 使用 promise/future 实现同步等待
-  // promise 在回调中设置结果，future 在此处等待结果
-  std::promise<bool> promise;
-  auto future = promise.get_future();
+  const size_t data_size = data.size();
+  const bool was_empty = pendingRequests_.empty();
+  const QueueSequence seq = enqueuedSeq_ + 1;
 
-  // 使用引用捕获 promise，在回调中设置结果
-  commitAsync(data, [&promise](bool success) { promise.set_value(success); });
+  pendingRequests_.emplace(data, nullptr, seq);
+  enqueuedSeq_ = seq;
+  currentBatchSize_ += data_size;
 
-  // 同步提交需要立即触发批量处理，否则如果 shouldSync() 返回 false，
-  // syncThreadFunc 不会调用 processBatch()，导致 future.get() 永久阻塞。
-  // 这里直接触发一次批量处理，确保当前请求能被及时处理。
-  // processBatch() 会处理队列中所有 pending 请求，不会破坏批量效果。
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!pendingRequests_.empty()) {
-      processBatch();
-    }
+  if (was_empty) {
+    batchDeadline_ = std::chrono::steady_clock::now() + syncInterval_;
+    hasBatchDeadline_ = true;
   }
 
-  // 等待异步操作完成并返回结果
-  return future.get();
+  if (seq > requestedDurableSeq_) {
+    requestedDurableSeq_ = seq;
+  }
+  cond_.notify_one();
+
+  durableCond_.wait(lock, [this, seq] {
+    return durableSeq_ >= seq || (failed_ && completedSeq_ >= seq) ||
+           (!workerRunning_ && pendingRequests_.empty());
+  });
+
+  return !failed_ && durableSeq_ >= seq;
+}
+
+GroupCommitManager::QueueSequence GroupCommitManager::captureSequence() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return enqueuedSeq_;
+}
+
+void GroupCommitManager::waitUntilDurable(QueueSequence sequence) {
+  std::unique_lock<std::mutex> lock(mutex_);
+  if (isOnWriterThreadLocked()) {
+    throw std::logic_error("GroupCommitManager: cannot wait on writer thread");
+  }
+  if (failed_) {
+    throw std::runtime_error("GroupCommitManager failed: " + lastError_);
+  }
+  if (sequence == 0 || durableSeq_ >= sequence) {
+    return;
+  }
+
+  if (sequence > requestedDurableSeq_) {
+    requestedDurableSeq_ = sequence;
+    cond_.notify_one();
+  }
+
+  durableCond_.wait(lock, [this, sequence] {
+    return durableSeq_ >= sequence || (failed_ && completedSeq_ >= sequence) ||
+           (!workerRunning_ && pendingRequests_.empty());
+  });
+
+  if (failed_) {
+    throw std::runtime_error("GroupCommitManager failed: " + lastError_);
+  }
+  if (durableSeq_ < sequence) {
+    throw std::runtime_error("GroupCommitManager stopped before sequence became durable");
+  }
 }
 
 void GroupCommitManager::flush() {
-  // 获取锁并立即处理当前队列中的所有请求
-  // 不等待批量或时间阈值，通常在程序退出前调用
+  waitUntilDurable(captureSequence());
+}
+
+std::future<void> GroupCommitManager::enqueueRotation(const std::string& next_path) {
+  if (next_path.empty()) {
+    throw std::invalid_argument("GroupCommitManager: next_path must not be empty");
+  }
+
   std::lock_guard<std::mutex> lock(mutex_);
-  if (!pendingRequests_.empty()) {
-    processBatch();
+  if (isOnWriterThreadLocked()) {
+    throw std::logic_error("GroupCommitManager: cannot enqueueRotation on writer thread");
+  }
+  if (!accepting_ || failed_) {
+    throw std::runtime_error("GroupCommitManager cannot enqueue rotation: " +
+                             (lastError_.empty() ? "not accepting writes" : lastError_));
+  }
+
+  auto promise = std::make_shared<std::promise<void>>();
+  auto fut = promise->get_future();
+  const QueueSequence seq = enqueuedSeq_ + 1;
+  pendingRequests_.push(CommitRequest::makeRotation(next_path, std::move(promise), seq));
+  enqueuedSeq_ = seq;
+  ++pendingRotations_;
+  if (seq > requestedDurableSeq_) {
+    requestedDurableSeq_ = seq;
+  }
+  cond_.notify_one();
+  return fut;
+}
+
+void GroupCommitManager::fsyncParentDirectory(const std::string& filepath) {
+  std::filesystem::path parent = std::filesystem::path(filepath).parent_path();
+  const std::string dir_path = parent.empty() ? "." : parent.string();
+  int dir_fd = ::open(dir_path.c_str(), O_RDONLY | O_DIRECTORY);
+  if (dir_fd < 0) {
+    throw std::runtime_error("open parent dir failed (" + dir_path +
+                             "): " + std::strerror(errno));
+  }
+  const int rc = ::fsync(dir_fd);
+  const int saved_errno = errno;
+  ::close(dir_fd);
+  if (rc != 0) {
+    throw std::runtime_error("fsync parent dir failed (" + dir_path +
+                             "): " + std::strerror(saved_errno));
   }
 }
 
-bool GroupCommitManager::writeBatch(const std::vector<CommitRequest> &batch,
-                                    size_t batchBytes) {
-#ifdef GCM_LATENCY_TRACE
-  auto append_start = std::chrono::steady_clock::now();
-#endif
+bool GroupCommitManager::executeRotation(const std::string& next_path,
+                                         std::string& error_out) {
+  TestHooks hooks;
+  {
+    std::lock_guard<std::mutex> lock(testHooksMutex_);
+    hooks = testHooks_;
+  }
+
+  try {
+    // 1. 同步旧 WAL 文件，确保切点 L 及之前的所有记录可靠落盘
+    if (file_) {
+      if (hooks.rotate_sync_old_fn) {
+        hooks.rotate_sync_old_fn(*file_);
+      } else {
+        file_->sync();
+      }
+    }
+
+    // 2. 打开新 WAL 文件
+    std::unique_ptr<AppendFile> new_file;
+    if (hooks.rotate_open_new_fn) {
+      new_file = hooks.rotate_open_new_fn(next_path);
+      if (!new_file) {
+        throw std::runtime_error("rotate_open_new_fn returned null file");
+      }
+    } else {
+      new_file = std::make_unique<AppendFile>(next_path);
+    }
+
+    // 3. 同步父目录，确保新 WAL 目录项持久化
+    std::filesystem::path parent = std::filesystem::path(next_path).parent_path();
+    const std::string dir_path = parent.empty() ? "." : parent.string();
+    if (hooks.rotate_fsync_dir_fn) {
+      hooks.rotate_fsync_dir_fn(dir_path);
+    } else {
+      fsyncParentDirectory(next_path);
+    }
+
+    // 4. 仅在全部成功后切换到新文件
+    file_ = std::move(new_file);
+    return true;
+  } catch (const std::exception& e) {
+    error_out = std::string("WAL rotation failed: ") + e.what();
+    LOG_ERROR << error_out;
+    return false;
+  } catch (...) {
+    error_out = "WAL rotation failed: unknown error";
+    LOG_ERROR << error_out;
+    return false;
+  }
+}
+
+void GroupCommitManager::setTestHooksForTest(TestHooks hooks) {
+  std::lock_guard<std::mutex> lock(testHooksMutex_);
+  testHooks_ = std::move(hooks);
+}
+
+bool GroupCommitManager::isWorkerReady() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return workerReady_;
+}
+
+bool GroupCommitManager::isOnWriterThreadLocked() const {
+  return workerRunning_ && workerThreadId_ != std::thread::id() &&
+         std::this_thread::get_id() == workerThreadId_;
+}
+
+bool GroupCommitManager::readyToFlushLocked() const {
+  if (pendingRequests_.empty()) {
+    return false;
+  }
+  if (stopping_ || failed_ || pendingRotations_ > 0) {
+    return true;
+  }
+  if (currentBatchSize_ >= batchSize_) {
+    return true;
+  }
+  if (requestedDurableSeq_ > durableSeq_) {
+    return true;
+  }
+  if (!hasBatchDeadline_ || std::chrono::steady_clock::now() >= batchDeadline_) {
+    return true;
+  }
+  return false;
+}
+
+void GroupCommitManager::invokeCallbackSafely(const CommitCallback& callback,
+                                              bool success) {
+  if (!callback) {
+    return;
+  }
+  try {
+    callback(success);
+  } catch (const std::exception& e) {
+    LOG_ERROR << "GroupCommitManager callback threw exception: " << e.what();
+  } catch (...) {
+    LOG_ERROR << "GroupCommitManager callback threw unknown exception";
+  }
+}
+
+bool GroupCommitManager::writeBatch(const std::vector<CommitRequest>& batch,
+                                    size_t batchBytes,
+                                    std::string& error_out) {
+  TestHooks hooks;
+  {
+    std::lock_guard<std::mutex> lock(testHooksMutex_);
+    hooks = testHooks_;
+  }
+
+  auto do_append = [&](const char* data, size_t len) {
+    if (len == 0) {
+      return;
+    }
+    if (hooks.append_fn) {
+      hooks.append_fn(*file_, data, len);
+    } else {
+      file_->append(data, len);
+    }
+  };
+
+  auto do_sync = [&]() {
+    if (hooks.sync_fn) {
+      hooks.sync_fn(*file_);
+    } else {
+      file_->sync();
+    }
+  };
 
   try {
     if (batch.size() == 1) {
-      const auto &data = batch.front().data;
-      if (!data.empty()) {
-        file_->append(data.data(), data.size());
-      }
+      const auto& data = batch.front().data;
+      do_append(data.data(), data.size());
     } else {
       std::string buffer;
       buffer.reserve(batchBytes);
-      for (const auto &request : batch) {
+      for (const auto& request : batch) {
         buffer.append(request.data);
       }
-      if (!buffer.empty()) {
-        file_->append(buffer.data(), buffer.size());
-      }
+      do_append(buffer.data(), buffer.size());
     }
 
-#ifdef GCM_LATENCY_TRACE
-    auto sync_start = std::chrono::steady_clock::now();
-    uint64_t append_ns =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(sync_start - append_start)
-            .count();
-#endif
-
-    file_->sync();
-
-#ifdef GCM_LATENCY_TRACE
-    auto sync_end = std::chrono::steady_clock::now();
-    uint64_t sync_ns =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(sync_end - sync_start)
-            .count();
-    {
-      auto &t = tls_trace;
-      t.batch_append_ns_sum += append_ns;
-      t.batch_sync_ns_sum += sync_ns;
-      t.batch_count++;
-      t.batch_requests_sum += batch.size();
-      t.batch_bytes_sum += batchBytes;
-    }
-#endif
-
+    do_sync();
     return true;
-  } catch (const std::exception &e) {
-    std::cerr << "Group commit failed: " << e.what() << std::endl;
+  } catch (const std::exception& e) {
+    error_out = e.what();
+    LOG_ERROR << "Group commit failed: " << error_out;
+    return false;
+  } catch (...) {
+    error_out = "unknown I/O error";
+    LOG_ERROR << "Group commit failed: " << error_out;
     return false;
   }
 }
 
 void GroupCommitManager::syncThreadFunc() {
-  // 后台线程主循环，负责批量处理提交请求
-#ifdef GCM_LATENCY_TRACE
-  // [VALIDATION LOG] 追踪无效唤醒率
-  // 由于谓词只检查 !running_（正常运行时为 false），每次 notify_one() 都会
-  // 导致线程醒来又立即睡回——即"无效唤醒"。下面的计数器追踪这种比率。
-  static thread_local uint64_t tls_total_wakeups = 0;
-  static thread_local uint64_t tls_futile_wakeups = 0;
-  static thread_local uint64_t tls_actual_processings = 0;
-  static thread_local auto tls_last_process_time = std::chrono::steady_clock::now();
-#endif
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    workerThreadId_ = std::this_thread::get_id();
+    workerReady_ = true;
+    readyCond_.notify_all();
+  }
 
-  while (running_) {
-    // -- 第1阶段：在锁保护下快速搬出队列 --
+  while (true) {
     std::vector<CommitRequest> batch;
     size_t batchBytes = 0;
+    QueueSequence batchMaxSeq = 0;
+    bool alreadyFailed = false;
+    bool isRotation = false;
+    std::string rotationNextPath;
+    std::shared_ptr<std::promise<void>> rotationPromise;
+    std::string existingError;
 
     {
       std::unique_lock<std::mutex> lock(mutex_);
 
-      // CRITICAL FIX: Only `!running_` in the predicate to eliminate CPU spin-loop.
-      //
-      // OLD bug: `!pendingRequests_.empty()` was in the predicate, causing wait_for to
-      // return immediately when data was queued. But the process gate also required
-      // `shouldSync()`. When data < batchSize_, the thread spun infinitely:
-      //   wake → shouldSync=false → skip → release → re-acquire → wake → ... SPIN
-      // This cacheline-bounced the mutex_, destroying producer throughput.
-      //
-      // NEW approach:
-      // 1. Thread sleeps until timeout (syncInterval_) or stop signal.
-      // 2. On wake: if shouldSync() ⇒ drain ALL pending to local vector under lock,
-      //    release lock, do file I/O outside lock.
-      // 3. No spin: predicate is always false while running_.
-      cond_.wait_for(lock, syncInterval_, [this] { return !running_; });
+      while (pendingRequests_.empty() && !stopping_) {
+        cond_.wait(lock);
+      }
 
-      if (!running_)
+      if (pendingRequests_.empty() && stopping_) {
         break;
+      }
 
-#ifdef GCM_LATENCY_TRACE
-      tls_total_wakeups++;
-#endif
+      while (!readyToFlushLocked()) {
+        if (hasBatchDeadline_) {
+          cond_.wait_until(lock, batchDeadline_, [this] { return readyToFlushLocked(); });
+        } else {
+          cond_.wait(lock, [this] { return readyToFlushLocked(); });
+        }
+      }
 
-      // Only flush when enough data (or enough time has passed).
-      // This preserves batching: all writes that arrived between timeouts
-      // are processed in a single append + fsync.
-      if (!pendingRequests_.empty() && shouldSync()) {
-        while (!pendingRequests_.empty()) {
+      alreadyFailed = failed_;
+      existingError = lastError_;
+
+      if (pendingRequests_.front().isRotation) {
+        CommitRequest rotReq = std::move(pendingRequests_.front());
+        pendingRequests_.pop();
+        if (pendingRotations_ > 0) {
+          --pendingRotations_;
+        }
+        isRotation = true;
+        batchMaxSeq = rotReq.sequence;
+        rotationNextPath = std::move(rotReq.nextPath);
+        rotationPromise = std::move(rotReq.rotationPromise);
+        if (!pendingRequests_.empty() && !pendingRequests_.front().isRotation) {
+          batchDeadline_ = std::chrono::steady_clock::now() + syncInterval_;
+          hasBatchDeadline_ = true;
+        } else {
+          hasBatchDeadline_ = false;
+        }
+      } else {
+        batch.reserve(pendingRequests_.size());
+        // 绝不跨轮转标记合批：遇到 isRotation 立即停止本批出队
+        while (!pendingRequests_.empty() && !pendingRequests_.front().isRotation) {
           batch.push_back(std::move(pendingRequests_.front()));
           batchBytes += batch.back().data.size();
+          batchMaxSeq = batch.back().sequence;
           pendingRequests_.pop();
         }
-        currentBatchSize_ = 0;
-        batchStartTime_ = std::chrono::steady_clock::now();
-#ifdef GCM_LATENCY_TRACE
-        tls_actual_processings++;
-#endif
+        if (currentBatchSize_ >= batchBytes) {
+          currentBatchSize_ -= batchBytes;
+        } else {
+          currentBatchSize_ = 0;
+        }
+        if (pendingRequests_.empty() || pendingRequests_.front().isRotation) {
+          hasBatchDeadline_ = false;
+        } else {
+          batchDeadline_ = std::chrono::steady_clock::now() + syncInterval_;
+          hasBatchDeadline_ = true;
+        }
       }
-#ifdef GCM_LATENCY_TRACE
-      else {
-        tls_futile_wakeups++;
+    }
+
+    if (isRotation) {
+      bool success = false;
+      std::string error_msg = existingError;
+      if (!alreadyFailed) {
+        success = executeRotation(rotationNextPath, error_msg);
       }
-#endif
 
-#ifdef GCM_LATENCY_TRACE
-      // [VALIDATION LOG] 每 100 次真实处理输出一次无效唤醒率
-      if (tls_actual_processings >= 100) {
-        auto now = std::chrono::steady_clock::now();
-        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                              now - tls_last_process_time)
-                              .count();
-        double futile_ratio =
-            (double)tls_futile_wakeups / (double)tls_total_wakeups * 100.0;
-
-        std::lock_guard<std::mutex> cout_lock(g_validate_log_mutex);
-        std::cout << "[GCM-VALIDATE] syncThread: total_wakeups=" << tls_total_wakeups
-                  << ", actual_processings=" << tls_actual_processings
-                  << ", futile_wakeups=" << tls_futile_wakeups
-                  << ", futile_ratio=" << futile_ratio << "%"
-                  << ", last_processing_interval_ms=" << elapsed_ms
-                  << ", batchSize=" << batchSize_
-                  << ", syncInterval_ms=" << syncInterval_.count() << std::endl;
-        // 重置计数器
-        tls_total_wakeups = 0;
-        tls_futile_wakeups = 0;
-        tls_actual_processings = 0;
-        tls_last_process_time = now;
+      if (!success) {
+        std::string final_err;
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          failed_ = true;
+          accepting_ = false;
+          if (lastError_.empty()) {
+            lastError_ = error_msg.empty() ? "WAL rotation failed" : error_msg;
+          }
+          final_err = lastError_;
+        }
+        if (rotationPromise) {
+          rotationPromise->set_exception(
+              std::make_exception_ptr(std::runtime_error(final_err)));
+        }
+      } else {
+        if (rotationPromise) {
+          rotationPromise->set_value();
+        }
       }
-#endif
-    } // mutex_ released — producers are NOT blocked during file I/O
 
-    if (batch.empty())
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (success && batchMaxSeq > durableSeq_) {
+          durableSeq_ = batchMaxSeq;
+        }
+        if (batchMaxSeq > completedSeq_) {
+          completedSeq_ = batchMaxSeq;
+        }
+        durableCond_.notify_all();
+      }
       continue;
+    }
 
-    // -- 第2阶段：文件 I/O（不持有 mutex_，不阻塞生产者） --
-    bool success = writeBatch(batch, batchBytes);
+    if (batch.empty()) {
+      continue;
+    }
 
-    // 更新统计（独立锁，不影响主路径）
+    TestHooks hooks;
     {
+      std::lock_guard<std::mutex> lock(testHooksMutex_);
+      hooks = testHooks_;
+    }
+
+    if (!alreadyFailed && hooks.before_write) {
+      hooks.before_write(batch.size(), batchBytes);
+    }
+
+    bool success = false;
+    std::string error_msg;
+    if (!alreadyFailed) {
+      success = writeBatch(batch, batchBytes, error_msg);
+    }
+
+    if (success) {
       std::lock_guard<std::mutex> statsLock(statsMutex_);
       totalCommits_ += batch.size();
       totalBatches_++;
       totalBytes_ += batchBytes;
-      lastSyncTime_ = std::chrono::steady_clock::now();
     }
 
-    // 回调通知（无锁）
-    for (const auto &req : batch) {
-      if (req.callback) {
-        req.callback(success);
+    if (!success) {
+      // 失败先关闭入口并记录错误，防止回调重入继续接受写入
+      std::lock_guard<std::mutex> lock(mutex_);
+      failed_ = true;
+      accepting_ = false;
+      if (lastError_.empty()) {
+        lastError_ = error_msg.empty() ? "Group commit I/O failed" : error_msg;
       }
     }
 
-#ifdef GCM_LATENCY_TRACE
+    // 锁外执行回调，完成后再推进 durableSeq_/completedSeq_ 并唤醒等待者，
+    // 确保 flush()/waitUntilDurable()/commitSync() 返回时本批回调也已全部完成。
+    for (const auto& req : batch) {
+      invokeCallbackSafely(req.callback, success);
+    }
+
     {
-      auto &t = tls_trace;
-      t.sync_cycle_ns_sum += 0; // not needed, keep placeholder
-      t.sync_cycle_count++;
-      report_trace_if_needed("syncThread");
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (success && batchMaxSeq > durableSeq_) {
+        durableSeq_ = batchMaxSeq;
+      }
+      if (batchMaxSeq > completedSeq_) {
+        completedSeq_ = batchMaxSeq;
+      }
+      durableCond_.notify_all();
     }
-#endif
   }
 
-  // 程序退出时，确保所有剩余请求都被处理
-  flush();
-}
-
-void GroupCommitManager::processBatch() {
-  // 如果队列为空，直接返回，避免无效处理
-  if (pendingRequests_.empty()) {
-    return;
-  }
-
-  std::vector<CommitRequest> batch;
-  size_t batchBytes = 0;
-
-  // 将队列中的所有请求移动到本地 vector 中
-  // 这样可以快速释放锁，减少锁持有时间，提升并发性能
-  while (!pendingRequests_.empty()) {
-    // 使用 move 避免数据拷贝，提升性能
-    batch.push_back(std::move(pendingRequests_.front()));
-    batchBytes += batch.back().data.size();
-    pendingRequests_.pop();
-  }
-
-  // 重置当前批次状态，为下一个批次做准备
-  currentBatchSize_ = 0;
-  batchStartTime_ = std::chrono::steady_clock::now();
-
-  bool success = writeBatch(batch, batchBytes);
-
-  // 更新统计信息，使用独立的锁避免影响主路径性能
   {
-    std::lock_guard<std::mutex> statsLock(statsMutex_);
-    totalCommits_ += batch.size();                    // 累计提交请求数
-    totalBatches_++;                                  // 累计批次数
-    totalBytes_ += batchBytes;                        // 累计字节数
-    lastSyncTime_ = std::chrono::steady_clock::now(); // 更新最后同步时间
+    std::lock_guard<std::mutex> lock(mutex_);
+    workerRunning_ = false;
+    workerReady_ = false;
+    workerThreadId_ = std::thread::id();
+    durableCond_.notify_all();
   }
-
-  // 调用所有请求的回调函数，通知提交结果
-  // 无论成功还是失败，都要通知所有等待的客户端
-  for (const auto &request : batch) {
-    if (request.callback) {
-      request.callback(success);
-    }
-  }
-}
-
-bool GroupCommitManager::shouldSync() const {
-  // Group Commit 的核心逻辑：检查是否应该触发同步
-  // 这是数据库系统中的经典优化，平衡吞吐量和延迟
-
-  // 触发条件1：批次大小达到阈值（保证吞吐量）
-  // 当累积的数据量达到设定阈值时，立即触发同步
-  // 这样可以充分利用磁盘的顺序写入性能
-  if (currentBatchSize_ >= batchSize_) {
-    return true;
-  }
-
-  // 触发条件2：时间间隔达到阈值（控制延迟）
-  // 即使数据量不够，也要在规定时间内强制同步
-  // 这样可以保证写入延迟不会无限增长
-  auto now = std::chrono::steady_clock::now();
-  auto elapsed =
-      std::chrono::duration_cast<std::chrono::milliseconds>(now - batchStartTime_);
-
-  return elapsed >= syncInterval_;
 }
 
 GroupCommitManager::Stats GroupCommitManager::getStats() const {
-  // 使用独立的统计锁，避免影响主路径的性能
   std::lock_guard<std::mutex> lock(statsMutex_);
 
   Stats stats;
@@ -486,17 +614,11 @@ GroupCommitManager::Stats GroupCommitManager::getStats() const {
   stats.totalBatches = totalBatches_;
   stats.totalBytes = totalBytes_;
 
-  // 计算平均批次大小，用于评估 Group Commit 的效果
-  // 批次大小越大，说明批量效果越好，fsync() 调用次数越少
   if (totalBatches_ > 0) {
     stats.avgBatchSize = static_cast<double>(totalCommits_) / totalBatches_;
   } else {
     stats.avgBatchSize = 0.0;
   }
-
-  // 简化的平均延迟计算
-  // 实际项目中可以维护更详细的延迟直方图
-  stats.avgLatency = syncInterval_;
 
   return stats;
 }

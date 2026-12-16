@@ -307,15 +307,16 @@ int main() {
   std::cout << "        Starship/GPT4/AWS 等节点没有 embedding，\n";
   std::cout << "        纯向量检索召回率 = 0%，GraphRAG 通过关系链找到它们\n";
 
-  // Prove GraphStore takes the cosine-HNSW path and still expands unembedded nodes.
+  // Prove GraphStore takes the graph-owned cosine-HNSW path and still expands unembedded
+  // nodes.
   GraphKVStore::AnnConfig ann_config;
   ann_config.dim = 16;
   ann_config.ef_search = 64;
-  const bool ann_enabled = kv->enable_ann_index(ann_config);
+  const bool ann_enabled = gs.EnableVectorIndex(ann_config);
   bool ann_path_passed = false;
   if (ann_enabled) {
     const auto query = make_test_cases().front().query_vec;
-    const auto entries = kv->vectorSearchGraph(query, 2);
+    const auto entries = gs.SearchSimilarNodesAnn(query, 2);
     const auto rag_results = gs.GraphRAGQuery(query, 2, 2);
     std::vector<std::string> rag_ids;
     for (const auto &node : rag_results) {
@@ -326,7 +327,7 @@ int main() {
     const bool found_falcon9 =
         std::find(rag_ids.begin(), rag_ids.end(), "Falcon9") != rag_ids.end();
     ann_path_passed = entries && !entries->empty() &&
-                      entries->front().first == "vec:SpaceX" && found_starship &&
+                      entries->front().first == "SpaceX" && found_starship &&
                       found_falcon9;
   }
   std::cout << "\nANN GraphRAG 集成：" << (ann_path_passed ? "PASS" : "FAIL") << "\n";

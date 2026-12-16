@@ -21,9 +21,17 @@ A high-performance, concurrent, in-memory key-value store optimized for C++ appl
 
 ---
 
-## 🛠 Quick Start
+## 🛠 Quick Start & Build
 
-Header-only integration — just include and go:
+Build with CMake (C++17, AVX2/FMA enabled; shared core sources compile once into `minkv_core`, with `minkv_http` for the optional HTTP layer):
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build --target test_vector_integration -j2
+./build/bin/test_vector_integration
+```
+
+Link your target against `minkv_core` and include `core/sharded_cache.h` (or `core/minkv.h`):
 
 ```cpp
 #include "core/sharded_cache.h"
@@ -34,7 +42,7 @@ int main() {
     // Each shard stores up to 1,000 entries; 16 shards in total
     minkv::db::ShardedCache<std::string, std::string> cache(1000, 16);
 
-    // Write with TTL (milliseconds)
+    // Write with TTL (milliseconds; 0 = no expiration, negative/overflow throws std::invalid_argument)
     cache.put("user:1001", "Robinson", 5000); // expires in 5 seconds
 
     // Read
@@ -101,8 +109,8 @@ MinKV provides a Graph-on-KV layer on top of `ShardedCache<string, string>`. Nod
 using namespace minkv::graph;
 using GraphKVStore = minkv::db::ShardedCache<std::string, std::string>;
 
-auto kv = std::make_shared<GraphKVStore>(65536, 16);
-GraphStore gs(kv);
+auto kv = GraphStore::CreateReliableKVStore(65536, 16); // kNoEviction for graph metadata safety
+GraphStore gs(kv); // shares GraphContext::forStore(kv) across instances bound to the same KV
 
 gs.AddNode({"Elon_Musk", R"({"role":"CEO"})"});
 gs.AddNode({"SpaceX",    R"({"type":"company"})"});
@@ -111,6 +119,8 @@ gs.AddNode({"Starship",  R"({"type":"rocket"})"});
 gs.AddEdge({"Elon_Musk", "SpaceX",  "founded"});
 gs.AddEdge({"SpaceX",    "Starship", "product"});
 
+// Optional cosine HNSW acceleration owned by GraphStore:
+// gs.EnableVectorIndex(dim);
 auto results = gs.GraphRAGQuery(query_vec, /*top_k=*/3, /*hop_depth=*/2);
 ```
 
@@ -118,7 +128,29 @@ GraphRAG returns vector-retrieved entry nodes first in similarity order, followe
 expanded nodes ordered by shortest hop distance and node ID. It does not truncate the
 expanded result set.
 
-Key implementation details include binary adjacency lists, thread-pool concurrent BFS, and crash-time adjacency repair via `RebuildAdjacencyList()`. GraphRAG experiments and run commands are documented in [`docs/tests/graph_function_test.md`](docs/tests/graph_function_test.md).
+Key implementation details include binary adjacency lists, shared `GraphContext` locking, `kNoEviction` reliable mode with node/edge quotas (`SetQuota`), thread-pool concurrent BFS, and crash-time adjacency repair via `RebuildAdjacencyList()`. GraphRAG experiments and run commands are documented in [`docs/tests/graph_function_test.md`](docs/tests/graph_function_test.md).
+
+---
+
+## 🔒 Persistence, HTTP & Logging Contracts
+
+- **TTL & Persistence Lifecycle**:
+  - `ttl_ms == 0` disables expiration; negative or overflowing `ttl_ms` throws `std::invalid_argument` (HTTP `400`). In-memory expiration uses `steady_clock` precision (`now >= deadline`); persisted deadlines use Unix milliseconds (`v2` WAL & snapshot, with read compatibility for `v1`).
+  - `MinKV::enablePersistence`, `disablePersistence`, `recoverFromDisk`, and `createSnapshot` propagate errors via exceptions (`std::logic_error` for invalid lifecycle transitions such as switching directories on a non-empty instance or writing to an unrecovered directory containing history; `std::runtime_error` for I/O/recovery failures). Destructors never throw — call `disablePersistence()` explicitly to verify shutdown flush.
+  - **Known boundaries**: Only confirmed trailing fragments on the latest active WAL file are auto-repaired; closed-file truncation, mid-file corruption, checksum mismatches, and I/O errors halt recovery while preserving original files. Multi-record eviction (`DELETE` + `PUT`) and multi-key graph mutations are not cross-key crash-atomic.
+- **HTTP Entrypoints** (`minkv_http`):
+  - `HttpServer` (default port `8080`: `/kv/*`, `/vector/*`, optional `/graph/*`, `/health`) and `graph_http_server` (default port `8081`: `/graph/*`, `/health`) share the same Graph request handlers (`src/server/graph_http_handlers.{h,cpp}`), including single (`query_embedding`) and batch (`query_embeddings`) `/graph/rag_query` and uniform HTTP `400` validation.
+  - Preserved differences: default port (`8080` vs `8081`), endpoint surface, and `/health` `"service"` identifier (`"MinKV Vector Database"` vs `"MinKV Graph HTTP Server"`).
+  - `POST /vector/put` accepts optional `metadata` (string/object/null) for MCP compatibility without persisting it in raw-float storage (`"metadata_persisted": false`); store structured metadata in `/graph/add_node` (`properties_json`) or separate KV entries.
+- **Unified Logging**:
+  - Async file logging is opt-in via `minkv::base::AsyncLogger::enableFileLogging(basename)` (0 buffer bytes and no `minkv.log` when disabled; core `WARN`/`ERROR`/`FATAL` logs route to `stderr` or a custom sink, and `disableFileLogging()`/`stop()` drains and fsyncs all buffered records).
+
+### Breaking C++ API changes in core consolidation
+
+- Use `MinKV::enablePersistence` or `ShardedCache::enable_persistence` for writes. Group commit owns append, flush and rotation. The standalone WAL writer, background sync controls, buffer size and `clear_all` have no direct replacements.
+- For offline inspection use `WriteAheadLog(dir).list_wal_files()` and `scanFile(path)`. Check the scan status before using entries. Enumeration errors throw. `read_file` is deprecated. The permissive aggregate readers `read_all`, `read_after_snapshot` and `ShardedCache::read_wal_after_lsn` were removed.
+- Recover with `MinKV::recoverFromDisk()` or `SimpleCheckpointManager::recover_from_disk()` before the first mutation. Repeating recovery before a mutation is safe. The cache's strict WAL reader, recovery guard and state publication are internal. Direct LSN reset is unavailable. Only use `WriteAheadLog::read_after_snapshot_strict` with exclusive access since it can truncate a partial tail.
+- The C++ health stubs and eviction degradation counters have no equivalent. HTTP `/health` still reports liveness. Remove references to `peak_qps`, `rotated_wal_path`, `CommitRequest::timestamp`, `avgLatency`, `enable_compression`, `write_buffer_size`, `compression_ratio` and `GCM_LATENCY_TRACE`. Expiration `avg_check_time` now measures mean work per round in milliseconds, excluding idle time.
 
 ---
 
@@ -153,9 +185,8 @@ MinKV/
 │   ├── persistence/    # WAL, checkpoint, recovery
 │   ├── vector/         # SIMD-accelerated vector ops
 │   ├── graph/          # Graph-on-KV layer (GraphStore, serializer, types)
-│   ├── base/           # Thread pool, logging, utilities
-│   └── tests/          # Benchmarks and unit tests
-├── tests/
+│   └── base/           # Thread pool, logging, utilities
+├── tests/              # Unit tests, integration tests, and benchmarks
 │   └── graph/          # Graph unit tests, PBT, GraphRAG accuracy test
 ├── mcp_server_go/      # Go MCP server (Cursor/Claude integration)
 ├── docs/

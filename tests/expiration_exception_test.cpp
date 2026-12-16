@@ -298,6 +298,70 @@ bool test_stats_with_exceptions() {
   return true;
 }
 
+/**
+ * @brief 测试快速唤醒、线程 join 与幂等 stop()（迁自 expiration_fast_wakeup_test /
+ * thread_join_verification_test）
+ */
+bool test_fast_wakeup_and_thread_join() {
+  std::cout << "\n=== Test: Fast Wakeup & Thread Join ===" << std::endl;
+
+  auto noop = [](size_t, size_t) -> size_t {
+    return 0;
+  };
+
+  // 1. 长 check_interval (5000ms) 下析构应立即唤醒并 join，而非等待完整间隔
+  {
+    auto start = std::chrono::steady_clock::now();
+    {
+      ExpirationManager mgr(noop, 4, 5000ms, 10);
+      while (mgr.getStats().total_checks == 0 &&
+             std::chrono::steady_clock::now() - start < 1s) {
+        std::this_thread::yield();
+      }
+      const auto stats = mgr.getStats();
+      TEST_ASSERT(stats.total_checks == 1, "First check should complete");
+      TEST_ASSERT(stats.avg_check_time < 1000ms, "Check time excludes idle interval");
+    }
+    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start);
+    TEST_ASSERT(elapsed.count() < 1000,
+                "Destructor should wake up fast without waiting 5000ms");
+  }
+
+  // 2. 多次快速创建/销毁均能安全 join 且总耗时远小于 check_interval 累加
+  {
+    auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < 6; ++i) {
+      ExpirationManager mgr(noop, 4, 1000ms, 10);
+      std::this_thread::sleep_for(10ms);
+    }
+    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start);
+    TEST_ASSERT(elapsed.count() < 1500,
+                "Multiple create/destroy cycles should join rapidly");
+  }
+
+  // 3. 构造后自动启动后台线程，作用域结束时 RAII 析构安全 join
+  {
+    std::atomic<bool> ran {false};
+    {
+      ExpirationManager mgr(
+          [&ran](size_t, size_t) -> size_t {
+            ran.store(true, std::memory_order_release);
+            return 0;
+          },
+          4,
+          20ms,
+          10);
+      std::this_thread::sleep_for(80ms);
+      TEST_ASSERT(ran.load(std::memory_order_acquire), "Worker should auto-start");
+    }
+  }
+
+  TEST_PASS("Fast wakeup, rapid lifecycle join, and RAII auto-start/join passed");
+  return true;
+}
+
 int main() {
   std::cout << "========================================" << std::endl;
   std::cout << "ExpirationManager Exception Safety Tests" << std::endl;
@@ -328,6 +392,10 @@ int main() {
   else
     failed++;
   if (test_stats_with_exceptions())
+    passed++;
+  else
+    failed++;
+  if (test_fast_wakeup_and_thread_join())
     passed++;
   else
     failed++;

@@ -73,6 +73,19 @@ Thumbs.db
 desktop.ini
 .DS_Store
 build_debug/
+build-release/
+build_*/
+
+# Local test run directories and benchmark artifacts
+test_data*/
+benchmark_results.csv
+search_performance_report.csv
+vector_performance_report.csv
+wal_ab_test_results.csv
+search_benchmark_output.txt
+latency_comparison.png
+speedup_comparison.png
+throughput_comparison.png
 
 # Assets (local only, not for GitHub)
 assets/

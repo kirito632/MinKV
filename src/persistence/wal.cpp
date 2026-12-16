@@ -6,10 +6,14 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <stdexcept>
+
+#include "../base/async_logger.h"
 
 namespace minkv {
 namespace db {
@@ -23,18 +27,10 @@ bool WriteAheadLog::parse_wal_index(const std::string &filename, uint64_t &index
       filename.substr(filename.size() - 4) != ".log") {
     return false;
   }
-  try {
-    index = std::stoull(filename.substr(4, filename.size() - 8));
-    return true;
-  } catch (...) {
-    return false;
-  }
-}
-
-int64_t WriteAheadLog::current_time_ms() {
-  auto now = std::chrono::high_resolution_clock::now();
-  auto duration = now.time_since_epoch();
-  return std::chrono::duration_cast<std::chrono::milliseconds>(duration).count();
+  const char *first = filename.data() + 4;
+  const char *last = filename.data() + filename.size() - 4;
+  const auto parsed = std::from_chars(first, last, index);
+  return parsed.ec == std::errc {} && parsed.ptr == last;
 }
 
 uint32_t LogEntry::compute_checksum() const {
@@ -58,148 +54,55 @@ uint32_t LogEntry::compute_checksum_with_expiry() const {
   return checksum;
 }
 
-WriteAheadLog::WriteAheadLog(const std::string &data_dir,
-                             size_t buffer_size,
-                             int64_t fsync_interval_ms)
-    : data_dir_(data_dir),
-      buffer_size_(buffer_size),
-      fsync_interval_ms_(fsync_interval_ms) {
-  try {
-    std::filesystem::create_directories(data_dir);
-    snapshot_dir_ = data_dir + "/snapshots";
-    std::filesystem::create_directories(snapshot_dir_);
-
-    buffer_.reserve(buffer_size_);
-
-    uint64_t max_index = 0;
-    for (const auto &path : list_wal_files()) {
-      uint64_t idx = 0;
-      if (parse_wal_index(std::filesystem::path(path).filename().string(), idx)) {
-        max_index = std::max(max_index, idx);
-      }
-    }
-
-    wal_file_index_ = (max_index == 0) ? 1 : max_index;
-    reopen_wal_file_locked(data_dir_ + "/" + wal_filename_for_index(wal_file_index_));
-  } catch (...) {
-    if (wal_fd_ >= 0) {
-      ::close(wal_fd_);
-      wal_fd_ = -1;
-    }
-    throw;
-  }
-}
-
-WriteAheadLog::~WriteAheadLog() {
-  stop_background_fsync();
-  flush();
-  if (wal_fd_ >= 0) {
-    ::close(wal_fd_);
-    wal_fd_ = -1;
-  }
-}
-
-bool WriteAheadLog::append(const LogEntry &entry) {
-  std::lock_guard<std::mutex> lock(buffer_mutex_);
-  if (!write_to_buffer(entry)) {
-    return false;
-  }
-  // fsync_interval_ms_ == 0 表示同步刷盘模式：每次写入立即 fsync
-  if (fsync_interval_ms_ == 0) {
-    return flush_buffer_to_disk();
-  }
-  return true;
-}
-
-bool WriteAheadLog::write_to_buffer(const LogEntry &entry) {
-  auto serialized = serialize_entry(entry);
-
-  // 检查缓冲区是否满
-  if (buffer_.size() + serialized.size() > buffer_size_) {
-    // 缓冲区满，先 fsync
-    if (!flush_buffer_to_disk()) {
-      return false;
+WriteAheadLog::WriteAheadLog(const std::string &data_dir) : data_dir_(data_dir) {
+  uint64_t max_index = 0;
+  for (const auto &path : list_wal_files()) {
+    uint64_t idx = 0;
+    if (parse_wal_index(std::filesystem::path(path).filename().string(), idx)) {
+      max_index = std::max(max_index, idx);
     }
   }
 
-  // 追加到缓冲区
-  buffer_.insert(buffer_.end(), serialized.begin(), serialized.end());
-  return true;
+  wal_file_index_ = (max_index == 0) ? 1 : max_index;
+  wal_file_ = (std::filesystem::path(data_dir_) / wal_filename_for_index(wal_file_index_))
+                  .string();
 }
 
-bool WriteAheadLog::flush_buffer_to_disk() {
-  if (buffer_.empty()) {
-    return true;
-  }
-
-  if (wal_fd_ < 0) {
-    return false;
-  }
-
-  // 用 POSIX write 写入，处理短写（partial write）
-  const uint8_t *ptr = buffer_.data();
-  size_t remaining = buffer_.size();
-  while (remaining > 0) {
-    ssize_t written = ::write(wal_fd_, ptr, remaining);
-    if (written < 0) {
-      if (errno == EINTR)
-        continue;   // 被信号中断，重试
-      return false; // 真正的写入错误（磁盘满等）
-    }
-    ptr += written;
-    remaining -= written;
-  }
-
-  // 真正的 fsync：把 OS page cache 刷到磁盘
-  if (::fsync(wal_fd_) != 0) {
-    return false;
-  }
-
-  buffer_.clear();
-  return true;
-}
-
-bool WriteAheadLog::flush() {
-  std::lock_guard<std::mutex> lock(buffer_mutex_);
-  return flush_buffer_to_disk();
-}
-
-std::vector<LogEntry> WriteAheadLog::read_file(const std::string &filepath,
-                                               ParseStatus *status) const {
-  std::vector<LogEntry> entries;
-  ParseStatus outcome = ParseStatus::kOk;
-  auto finish = [&](ParseStatus value) {
-    if (status != nullptr) {
-      *status = value;
-    }
-    return entries;
-  };
+WriteAheadLog::WalScanResult WriteAheadLog::scanFile(const std::string &filepath) const {
+  WalScanResult result;
+  result.status = ParseStatus::kOk;
+  result.valid_bytes = 0;
+  result.error_offset = std::nullopt;
 
   int fd = ::open(filepath.c_str(), O_RDONLY);
   if (fd == -1) {
-    std::cerr << "[WAL] cannot open " << filepath << ": " << std::strerror(errno)
-              << std::endl;
-    return finish(ParseStatus::kIoError);
+    LOG_ERROR << "[WAL] cannot open " << filepath << ": " << std::strerror(errno);
+    result.status = ParseStatus::kIoError;
+    result.error_offset = 0;
+    return result;
   }
 
   ::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
   ::posix_fadvise(fd, 0, 0, POSIX_FADV_WILLNEED);
 
-  off_t file_size = ::lseek(fd, 0, SEEK_END);
-  ::lseek(fd, 0, SEEK_SET);
-  if (file_size < 0) {
+  struct stat st {};
+
+  if (::fstat(fd, &st) != 0 || st.st_size < 0) {
     ::close(fd);
-    return finish(ParseStatus::kIoError);
-  }
-  if (file_size == 0) {
-    ::close(fd);
-    return finish(ParseStatus::kOk);
+    result.status = ParseStatus::kIoError;
+    result.error_offset = 0;
+    return result;
   }
 
-  // Read the whole file, tolerating short reads. The old code did a single
-  // ::read() and treated anything less than file_size as "no entries", which
-  // made a live WAL look empty and let cleanup_logs_up_to() delete it.
-  std::vector<uint8_t> data(static_cast<size_t>(file_size));
+  const size_t file_size = static_cast<size_t>(st.st_size);
+  if (file_size == 0) {
+    ::close(fd);
+    return result;
+  }
+
+  // 补读所有短读（short read）并处理 EINTR；若在达到 file_size 前遇到 EOF 或错误，
+  // 记为物理短读 / I/O 错误，禁止当作空文件或正常截断处理。
+  std::vector<uint8_t> data(file_size);
   size_t filled = 0;
   while (filled < data.size()) {
     const ssize_t got = ::pread(
@@ -208,182 +111,382 @@ std::vector<LogEntry> WriteAheadLog::read_file(const std::string &filepath,
       if (errno == EINTR) {
         continue;
       }
-      std::cerr << "[WAL] read failed on " << filepath << ": " << std::strerror(errno)
-                << std::endl;
+      LOG_ERROR << "[WAL] read failed on " << filepath << ": " << std::strerror(errno);
       ::close(fd);
-      return finish(ParseStatus::kIoError);
+      result.status = ParseStatus::kIoError;
+      result.valid_bytes = 0;
+      result.error_offset = filled;
+      return result;
     }
     if (got == 0) {
-      break; // the file shrank underneath us
+      LOG_ERROR << "[WAL] short read (unexpected EOF) on " << filepath << " at offset "
+                << filled << " of " << file_size;
+      ::close(fd);
+      result.status = ParseStatus::kIoError;
+      result.valid_bytes = 0;
+      result.error_offset = filled;
+      return result;
     }
     filled += static_cast<size_t>(got);
   }
   ::close(fd);
-  data.resize(filled);
 
-  size_t offset = 0;
+  constexpr size_t kMinV1BodySize = 1 + sizeof(uint32_t) + sizeof(uint32_t) +
+                                    sizeof(int64_t) + sizeof(uint64_t) +
+                                    sizeof(uint32_t);                 // 29 bytes
+  constexpr size_t kMinV2BodySize = kMinV1BodySize + sizeof(int64_t); // 37 bytes
+
+  uint64_t offset = 0;
   while (offset < data.size()) {
-    if (offset + sizeof(uint32_t) > data.size()) {
-      outcome = ParseStatus::kTruncated; // the last record's size prefix
-      break;
+    const uint64_t record_offset = offset;
+    const size_t remaining_from_start = data.size() - static_cast<size_t>(offset);
+
+    if (remaining_from_start < sizeof(uint32_t)) {
+      // 1..3 字节残缺长度前缀：可确认的尾部残片
+      result.status = ParseStatus::kTruncated;
+      result.valid_bytes = record_offset;
+      result.error_offset = record_offset;
+      return result;
     }
 
     uint32_t entry_size = 0;
     std::memcpy(&entry_size, data.data() + offset, sizeof(entry_size));
-    offset += sizeof(entry_size);
+    const size_t payload_offset = static_cast<size_t>(offset) + sizeof(uint32_t);
+    const size_t payload_available = data.size() - payload_offset;
 
-    if (entry_size == 0 || entry_size > data.size() - offset) {
-      outcome = ParseStatus::kTruncated; // the last record's payload
-      break;
+    if (entry_size < kMinV1BodySize) {
+      // 长度前缀小于最小合法记录（v1=29B, v2=37B）：属于长度损坏，不可视为普通截断。
+      result.status = ParseStatus::kCorrupt;
+      result.valid_bytes = record_offset;
+      result.error_offset = record_offset;
+      return result;
     }
 
-    auto entry = deserialize_entry(data.data() + offset, entry_size);
+    if (entry_size > payload_available) {
+      // 载荷不完整：进一步校验已写入的头部字段，过滤掉中段长度损坏。
+      bool plausible_tail = true;
+      if (payload_available >= 1) {
+        const uint8_t op = data[payload_offset];
+        if (op != LogEntry::PUT && op != LogEntry::DELETE && op != LogEntry::SNAPSHOT &&
+            op != LogEntry::CLEAR) {
+          plausible_tail = false;
+        }
+      }
+      if (plausible_tail && payload_available >= 1 + sizeof(uint32_t)) {
+        uint32_t key_len = 0;
+        std::memcpy(&key_len, data.data() + payload_offset + 1, sizeof(key_len));
+        if (key_len > entry_size - kMinV1BodySize) {
+          plausible_tail = false;
+        } else if (payload_available >= 1 + sizeof(uint32_t) +
+                                            static_cast<size_t>(key_len) +
+                                            sizeof(uint32_t)) {
+          uint32_t value_len = 0;
+          std::memcpy(&value_len,
+                      data.data() + payload_offset + 1 + sizeof(uint32_t) + key_len,
+                      sizeof(value_len));
+          const uint64_t v1_total =
+              static_cast<uint64_t>(kMinV1BodySize) + key_len + value_len;
+          const uint64_t v2_total =
+              static_cast<uint64_t>(kMinV2BodySize) + key_len + value_len;
+          if (entry_size != v1_total && entry_size != v2_total) {
+            plausible_tail = false;
+          }
+        }
+      }
+
+      result.status = plausible_tail ? ParseStatus::kTruncated : ParseStatus::kCorrupt;
+      result.valid_bytes = record_offset;
+      result.error_offset = record_offset;
+      return result;
+    }
+
+    auto entry = deserialize_entry(data.data() + payload_offset, entry_size);
     if (!entry) {
-      // Complete bytes but a bad checksum: this is damage, not a crash tail.
-      // Stop here and say so -- there may be usable records after it.
-      outcome = ParseStatus::kCorrupt;
-      break;
+      result.status = ParseStatus::kCorrupt;
+      result.valid_bytes = record_offset;
+      result.error_offset = record_offset;
+      return result;
     }
-    entries.push_back(std::move(*entry));
-    offset += entry_size;
-  }
 
-  if (outcome == ParseStatus::kOk && filled < static_cast<size_t>(file_size)) {
-    outcome = ParseStatus::kTruncated;
-  }
-  return finish(outcome);
-}
-
-std::vector<LogEntry> WriteAheadLog::read_all() {
-  std::vector<LogEntry> entries;
-  for (const auto &path : list_wal_files()) {
-    ParseStatus status = ParseStatus::kOk;
-    auto file_entries = read_file(path, &status);
-    if (status == ParseStatus::kCorrupt || status == ParseStatus::kIoError) {
-      std::cerr << "[WAL] " << path << " could not be parsed completely ("
-                << (status == ParseStatus::kCorrupt ? "corrupt record" : "io error")
-                << "); recovery may be missing the entries that follow." << std::endl;
-    }
-    entries.insert(entries.end(), file_entries.begin(), file_entries.end());
-  }
-  return entries;
-}
-
-std::vector<LogEntry> WriteAheadLog::read_after_snapshot(uint64_t snapshot_lsn) {
-  auto all_entries = read_all();
-
-  std::vector<LogEntry> result;
-  for (const auto &entry : all_entries) {
-    if (entry.lsn > snapshot_lsn) {
-      result.push_back(entry);
-    }
+    result.entries.push_back(std::move(*entry));
+    offset = record_offset + sizeof(uint32_t) + entry_size;
+    result.valid_bytes = offset;
   }
 
   return result;
 }
 
-std::string WriteAheadLog::rotate() {
-  std::lock_guard<std::mutex> lock(buffer_mutex_);
-  if (!flush_buffer_to_disk()) {
-    throw std::runtime_error("rotate: failed to flush current WAL");
-  }
-
-  std::string old_path = wal_file_;
-  ++wal_file_index_;
-  reopen_wal_file_locked(data_dir_ + "/" + wal_filename_for_index(wal_file_index_));
-  return old_path;
+void WriteAheadLog::set_tail_repair_fsync_for_test(std::function<int(int)> fsync_fn) {
+  std::lock_guard<std::mutex> lock(wal_state_mutex_);
+  tail_repair_fsync_for_test_ = std::move(fsync_fn);
 }
 
-void WriteAheadLog::start_background_fsync() {
-  std::lock_guard<std::mutex> lifecycle_lock(fsync_lifecycle_mutex_);
-
-  if (fsync_interval_ms_ == 0 || fsync_running_.load(std::memory_order_acquire)) {
-    return;
+bool WriteAheadLog::sync_active_file_locked(uint64_t valid_bytes,
+                                            std::string *error_out) {
+  const int sync_fd = ::open(wal_file_.c_str(), O_RDWR);
+  if (sync_fd < 0) {
+    const std::string msg = "[WAL] cannot open active file for sync: " + wal_file_ +
+                            ", valid_bytes=" + std::to_string(valid_bytes) +
+                            ", error=" + std::strerror(errno);
+    if (error_out) {
+      *error_out = msg;
+    }
+    return false;
   }
 
-  if (fsync_thread_.joinable()) {
-    fsync_thread_.join();
+  const int fsync_rc = tail_repair_fsync_for_test_ ? tail_repair_fsync_for_test_(sync_fd)
+                                                   : ::fsync(sync_fd);
+  ::close(sync_fd);
+  if (fsync_rc != 0) {
+    const std::string msg = "[WAL] fsync active file failed on " + wal_file_ +
+                            ", valid_bytes=" + std::to_string(valid_bytes);
+    if (error_out) {
+      *error_out = msg;
+    }
+    return false;
   }
-
-  fsync_running_.store(true, std::memory_order_release);
-  try {
-    fsync_thread_ = std::thread([this]() { this->fsync_thread_main(); });
-  } catch (...) {
-    fsync_running_.store(false, std::memory_order_release);
-    throw;
-  }
+  return true;
 }
 
-void WriteAheadLog::stop_background_fsync() {
-  std::lock_guard<std::mutex> lifecycle_lock(fsync_lifecycle_mutex_);
-
-  bool was_running = fsync_running_.exchange(false, std::memory_order_acq_rel);
-  if (!was_running && !fsync_thread_.joinable()) {
-    return;
+bool WriteAheadLog::repair_active_tail_locked(std::string *error_out) {
+  auto scan = scanFile(wal_file_);
+  if (scan.status == ParseStatus::kOk) {
+    return sync_active_file_locked(scan.valid_bytes, error_out);
   }
 
-  fsync_cv_.notify_all();
-
-  if (fsync_thread_.joinable()) {
-    fsync_thread_.join();
-  }
-}
-
-void WriteAheadLog::fsync_thread_main() {
-  // 防御性检查：同步刷盘模式不会启动后台线程。
-  if (fsync_interval_ms_ == 0) {
-    return;
-  }
-  while (true) {
-    std::unique_lock<std::mutex> lock(fsync_cv_mutex_);
-    fsync_cv_.wait_for(lock, std::chrono::milliseconds(fsync_interval_ms_), [this] {
-      return !fsync_running_.load(std::memory_order_relaxed);
-    });
-
-    if (!fsync_running_.load(std::memory_order_relaxed)) {
-      break;
+  if (scan.status == ParseStatus::kTruncated) {
+    const int repair_fd = ::open(wal_file_.c_str(), O_RDWR);
+    if (repair_fd < 0) {
+      const std::string msg =
+          "[WAL] cannot open active file for tail repair: " + wal_file_ +
+          ", error=" + std::strerror(errno);
+      if (error_out) {
+        *error_out = msg;
+      }
+      return false;
     }
 
-    lock.unlock();
-    flush();
+    if (::ftruncate(repair_fd, static_cast<off_t>(scan.valid_bytes)) != 0) {
+      const int saved_errno = errno;
+      ::close(repair_fd);
+      const std::string msg = "[WAL] ftruncate failed on " + wal_file_ +
+                              ", valid_bytes=" + std::to_string(scan.valid_bytes) +
+                              ", error=" + std::strerror(saved_errno);
+      if (error_out) {
+        *error_out = msg;
+      }
+      return false;
+    }
+    const int fsync_rc = tail_repair_fsync_for_test_
+                           ? tail_repair_fsync_for_test_(repair_fd)
+                           : ::fsync(repair_fd);
+    ::close(repair_fd);
+    if (fsync_rc != 0) {
+      const std::string msg = "[WAL] fsync after tail truncate failed on " + wal_file_ +
+                              ", valid_bytes=" + std::to_string(scan.valid_bytes);
+      if (error_out) {
+        *error_out = msg;
+      }
+      return false;
+    }
+    return true;
   }
+
+  const char *kind = (scan.status == ParseStatus::kCorrupt) ? "corrupt" : "io_error";
+  const std::string msg =
+      "[WAL] active file " + wal_file_ + " cannot be repaired (" + kind +
+      "), valid_bytes=" + std::to_string(scan.valid_bytes) +
+      ", error_offset=" + std::to_string(scan.error_offset.value_or(scan.valid_bytes));
+  if (error_out) {
+    *error_out = msg;
+  }
+  return false;
+}
+
+bool WriteAheadLog::repair_active_tail(std::string *error_out) {
+  std::lock_guard<std::mutex> lock(wal_state_mutex_);
+  return repair_active_tail_locked(error_out);
+}
+
+bool WriteAheadLog::read_after_snapshot_strict(uint64_t snapshot_lsn,
+                                               std::vector<LogEntry> &out_entries,
+                                               std::string *error_out,
+                                               bool require_active) {
+  out_entries.clear();
+  std::vector<std::string> files;
+  if (!list_wal_files_checked(files, error_out)) {
+    if (error_out) {
+      LOG_ERROR << *error_out;
+    }
+    return false;
+  }
+  // 成功枚举且无 WAL 文件（空目录或纯快照目录）：跳过 WAL 同步，不创建占位文件。
+  if (files.empty()) {
+    if (require_active && error_out) {
+      *error_out = "[WAL] missing active WAL: " + current_wal_path();
+    }
+    return !require_active;
+  }
+
+  const std::string active_path = current_wal_path();
+  if (files.back() != active_path) {
+    const std::string msg = "[WAL] active WAL path mismatch: expected " + active_path +
+                            ", found last file " + files.back();
+    if (error_out) {
+      *error_out = msg;
+    }
+    LOG_ERROR << msg;
+    return false;
+  }
+
+  for (size_t i = 0; i < files.size(); ++i) {
+    const std::string &path = files[i];
+    const bool is_active = (i + 1 == files.size());
+    auto scan = scanFile(path);
+
+    if (is_active &&
+        (scan.status == ParseStatus::kOk || scan.status == ParseStatus::kTruncated)) {
+      std::string repair_err;
+      if (!repair_active_tail(&repair_err)) {
+        if (error_out) {
+          *error_out = repair_err;
+        }
+        LOG_ERROR << repair_err;
+        out_entries.clear();
+        return false;
+      }
+    } else if (scan.status != ParseStatus::kOk) {
+      const char *kind = "unknown";
+      if (scan.status == ParseStatus::kTruncated) {
+        kind = "truncated_closed_file";
+      } else if (scan.status == ParseStatus::kCorrupt) {
+        kind = "corrupt";
+      } else if (scan.status == ParseStatus::kIoError) {
+        kind = "io_error";
+      }
+      const std::string msg =
+          "[WAL] unrecoverable WAL file " + path + " (" + kind +
+          "), valid_bytes=" + std::to_string(scan.valid_bytes) + ", error_offset=" +
+          std::to_string(scan.error_offset.value_or(scan.valid_bytes));
+      if (error_out) {
+        *error_out = msg;
+      }
+      LOG_ERROR << msg;
+      out_entries.clear();
+      return false;
+    }
+
+    for (auto &entry : scan.entries) {
+      if (entry.lsn > snapshot_lsn) {
+        out_entries.push_back(std::move(entry));
+      }
+    }
+  }
+
+  return true;
+}
+
+std::vector<LogEntry> WriteAheadLog::read_file(const std::string &filepath,
+                                               ParseStatus *status) const {
+  auto scan = scanFile(filepath);
+  if (status != nullptr) {
+    *status = scan.status;
+  }
+  return std::move(scan.entries);
 }
 
 size_t WriteAheadLog::get_log_size() const {
   size_t total_size = 0;
-  for (const auto &path : list_wal_files()) {
+  // Size is advisory. An enumeration failure must not terminate the checkpoint worker.
+  std::vector<std::string> files;
+  std::string error;
+  if (!list_wal_files_checked(files, &error)) {
+    LOG_ERROR << error;
+    return 0;
+  }
+  for (const auto &path : files) {
     std::error_code ec;
-    total_size += std::filesystem::file_size(path, ec);
+    const auto size = std::filesystem::file_size(path, ec);
+    if (!ec) {
+      total_size += size;
+    }
   }
-
-  size_t buf_size = 0;
-  {
-    std::lock_guard<std::mutex> lock(buffer_mutex_);
-    buf_size = buffer_.size();
-  }
-
-  return total_size + buf_size;
+  return total_size;
 }
 
 std::string WriteAheadLog::current_wal_path() const {
-  std::lock_guard<std::mutex> lock(buffer_mutex_);
+  std::lock_guard<std::mutex> lock(wal_state_mutex_);
   return std::string(wal_file_);
 }
 
-std::vector<std::string> WriteAheadLog::list_wal_files() const {
-  std::vector<std::pair<uint64_t, std::string>> indexed;
-  if (!std::filesystem::exists(data_dir_)) {
-    return {};
+std::string WriteAheadLog::nextWalPath() const {
+  std::lock_guard<std::mutex> lock(wal_state_mutex_);
+  return (std::filesystem::path(data_dir_) / wal_filename_for_index(wal_file_index_ + 1))
+      .string();
+}
+
+void WriteAheadLog::commit_rotation(const std::string &new_wal_path) {
+  std::lock_guard<std::mutex> lock(wal_state_mutex_);
+  uint64_t idx = 0;
+  if (parse_wal_index(std::filesystem::path(new_wal_path).filename().string(), idx)) {
+    wal_file_index_ = std::max(wal_file_index_, idx);
+  } else {
+    ++wal_file_index_;
+  }
+  wal_file_ = new_wal_path;
+}
+
+bool WriteAheadLog::list_wal_files_checked(std::vector<std::string> &files,
+                                           std::string *error_out) const {
+  files.clear();
+  std::error_code ec;
+  const bool exists = std::filesystem::exists(data_dir_, ec);
+  if (ec) {
+    if (error_out) {
+      *error_out = "[WAL] cannot access data_dir " + data_dir_ + ": " + ec.message();
+    }
+    return false;
+  }
+  if (!exists) {
+    return true;
+  }
+  const bool is_dir = std::filesystem::is_directory(data_dir_, ec);
+  if (ec || !is_dir) {
+    if (error_out) {
+      *error_out = "[WAL] data_dir is not a directory: " + data_dir_ +
+                   (ec ? (": " + ec.message()) : "");
+    }
+    return false;
   }
 
-  for (const auto &entry : std::filesystem::directory_iterator(data_dir_)) {
-    if (!entry.is_regular_file()) {
-      continue;
+  std::vector<std::pair<uint64_t, std::string>> indexed;
+  std::filesystem::directory_iterator it(data_dir_, ec);
+  if (ec) {
+    if (error_out) {
+      *error_out =
+          "[WAL] failed to enumerate data_dir " + data_dir_ + ": " + ec.message();
     }
+    return false;
+  }
+  while (it != std::filesystem::directory_iterator()) {
     uint64_t index = 0;
-    auto filename = entry.path().filename().string();
-    if (parse_wal_index(filename, index)) {
-      indexed.emplace_back(index, entry.path().string());
+    if (parse_wal_index(it->path().filename().string(), index)) {
+      if (!it->is_regular_file(ec) || ec) {
+        if (error_out) {
+          *error_out = "[WAL] cannot inspect WAL file " + it->path().string() +
+                       (ec ? ": " + ec.message() : ": not a regular file");
+        }
+        return false;
+      }
+      indexed.emplace_back(index, it->path().string());
+    }
+    // A failed increment can also reach end, so inspect ec before the next test.
+    it.increment(ec);
+    if (ec) {
+      if (error_out) {
+        *error_out = "[WAL] failed while enumerating " + data_dir_ + ": " + ec.message();
+      }
+      return false;
     }
   }
 
@@ -391,37 +494,50 @@ std::vector<std::string> WriteAheadLog::list_wal_files() const {
     return lhs.first < rhs.first;
   });
 
-  std::vector<std::string> files;
   files.reserve(indexed.size());
-  for (const auto &it : indexed) {
-    files.push_back(it.second);
+  for (const auto &item : indexed) {
+    files.push_back(item.second);
+  }
+  return true;
+}
+
+std::vector<std::string> WriteAheadLog::list_wal_files() const {
+  std::vector<std::string> files;
+  std::string error;
+  if (!list_wal_files_checked(files, &error)) {
+    throw std::runtime_error(error);
   }
   return files;
 }
 
 void WriteAheadLog::cleanup_logs_up_to(uint64_t snapshot_lsn) {
+  const std::string active_path = current_wal_path();
   auto files = list_wal_files();
   if (files.size() <= 1) {
     return;
   }
 
   for (size_t i = 0; i + 1 < files.size(); ++i) {
-    ParseStatus status = ParseStatus::kOk;
-    auto entries = read_file(files[i], &status);
+    if (files[i] == active_path) {
+      continue;
+    }
+    auto scan = scanFile(files[i]);
 
-    // A file we could not parse completely may still hold records after the
-    // damage, so its LSN range is unknown -- deleting it would turn a
-    // recoverable problem into data loss. A crash-truncated tail is fine:
-    // nothing follows it.
-    if (status != ParseStatus::kOk && status != ParseStatus::kTruncated) {
-      std::cerr << "[WAL] keeping " << files[i] << ": it could not be parsed completely ("
-                << (status == ParseStatus::kCorrupt ? "corrupt record" : "io error")
-                << "), so its LSN range is unknown." << std::endl;
+    // 仅允许清理完整解析（kOk）的已封闭文件；封闭文件残缺、损坏或 I/O 错误均保留原文件。
+    if (scan.status != ParseStatus::kOk) {
+      const char *kind = "io error";
+      if (scan.status == ParseStatus::kTruncated) {
+        kind = "truncated closed file";
+      } else if (scan.status == ParseStatus::kCorrupt) {
+        kind = "corrupt record";
+      }
+      LOG_WARN << "[WAL] keeping " << files[i] << ": it could not be parsed completely ("
+               << kind << ", valid_bytes=" << scan.valid_bytes << ").";
       continue;
     }
 
     uint64_t max_lsn = 0;
-    for (const auto &entry : entries) {
+    for (const auto &entry : scan.entries) {
       max_lsn = std::max(max_lsn, entry.lsn);
     }
     if (max_lsn <= snapshot_lsn) {
@@ -429,25 +545,6 @@ void WriteAheadLog::cleanup_logs_up_to(uint64_t snapshot_lsn) {
       std::filesystem::remove(files[i], ec);
     }
   }
-}
-
-size_t WriteAheadLog::get_buffer_size() const {
-  std::lock_guard<std::mutex> lock(buffer_mutex_);
-  return buffer_.size();
-}
-
-void WriteAheadLog::clear_all() {
-  std::lock_guard<std::mutex> lock(buffer_mutex_);
-
-  // ftruncate 截断当前 WAL 文件，保持同一 inode，GCM 的 fd 不失效
-  if (wal_fd_ >= 0) {
-    if (::ftruncate(wal_fd_, 0) != 0) {
-      throw std::runtime_error("clear_all: ftruncate failed: " +
-                               std::string(std::strerror(errno)));
-    }
-  }
-
-  buffer_.clear();
 }
 
 std::string WriteAheadLog::serialize_entry(const LogEntry &entry) {
@@ -500,20 +597,6 @@ std::string WriteAheadLog::serialize_entry(const LogEntry &entry) {
   data.append(reinterpret_cast<const char *>(&checksum), sizeof(checksum));
 
   return data;
-}
-
-void WriteAheadLog::reopen_wal_file_locked(const std::string &filepath) {
-  if (wal_fd_ >= 0) {
-    ::close(wal_fd_);
-    wal_fd_ = -1;
-  }
-
-  wal_file_ = filepath;
-  wal_fd_ = ::open(wal_file_.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
-  if (wal_fd_ < 0) {
-    throw std::runtime_error(std::string("Failed to open WAL file: ") + wal_file_ + " (" +
-                             std::strerror(errno) + ")");
-  }
 }
 
 std::optional<LogEntry> WriteAheadLog::deserialize_entry(const uint8_t *data,

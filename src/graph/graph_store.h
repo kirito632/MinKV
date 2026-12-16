@@ -1,8 +1,11 @@
 #pragma once
 
 #include <climits>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -34,6 +37,45 @@ namespace graph {
 using GraphKVStore = minkv::db::ShardedCache<std::string, std::string>;
 
 /**
+ * GraphContext — 同一底层 KV 存储上多个 GraphStore 共享的图上下文
+ *
+ * 持有共享 KV、图级读写锁、节点与边计数、配额及待修复标志。
+ * 通过 GraphContext::forStore(kv) 按 shared_ptr 所有权维护弱引用注册表，
+ * 避免在注册表锁内访问 KV；上下文释放后再次创建会从存储重新校验计数。
+ */
+class GraphContext {
+public:
+  static std::shared_ptr<GraphContext> forStore(const std::shared_ptr<GraphKVStore> &kv);
+
+  std::shared_ptr<GraphKVStore> kv() const { return kv_; }
+
+  std::shared_mutex &mutex() const { return mutex_; }
+
+  size_t nodeCount() const;
+  size_t edgeCount() const;
+  size_t maxNodes() const;
+  size_t maxEdges() const;
+  bool needsRepair() const;
+
+  void setQuotas(size_t max_nodes, size_t max_edges);
+  void syncCountsFromStoreLocked();
+
+private:
+  friend class GraphStore;
+  explicit GraphContext(std::shared_ptr<GraphKVStore> kv);
+  void ensureInitialized();
+
+  std::shared_ptr<GraphKVStore> kv_;
+  mutable std::shared_mutex mutex_;
+  std::once_flag init_once_;
+  size_t node_count_ {0};
+  size_t edge_count_ {0};
+  size_t max_nodes_ {0};
+  size_t max_edges_ {0};
+  bool needs_repair_ {false};
+};
+
+/**
  * GraphStore — 图数据库的顶层接口
  *
  * 职责：
@@ -51,14 +93,49 @@ using GraphKVStore = minkv::db::ShardedCache<std::string, std::string>;
 class GraphStore {
 public:
   /**
-   * 构造函数：接管或共享一个已创建好的 KV 存储实例
+   * 构造函数：基于共享 GraphContext 创建图存储实例
    *
-   * @param kv_store   底层 KV 存储
-   * @param n_threads  并发 BFS 的线程池大小，默认 hardware_concurrency
+   * @param context    共享图上下文（不可为空）
+   * @param n_threads  并发 BFS/检索的线程池大小，默认 hardware_concurrency
    *                   传 0 或 1 时退化为串行（不启动线程池）
    */
-  explicit GraphStore(std::shared_ptr<GraphKVStore> kv_store,
+  explicit GraphStore(std::shared_ptr<GraphContext> context,
                       size_t n_threads = std::thread::hardware_concurrency());
+
+  /**
+   * 兼容构造函数：委托 GraphContext::forStore(kv) 获取共享上下文
+   *
+   * @param kv         底层 KV 存储
+   * @param n_threads  并发 BFS/检索的线程池大小，默认 hardware_concurrency
+   *                   传 0 或 1 时退化为串行（不启动线程池）
+   */
+  explicit GraphStore(std::shared_ptr<GraphKVStore> kv,
+                      size_t n_threads = std::thread::hardware_concurrency());
+
+  /** 返回当前实例绑定的共享 GraphContext */
+  std::shared_ptr<GraphContext> context() const { return context_; }
+
+  /**
+   * 创建可靠图模式专用的禁止淘汰 KV 存储实例（kNoEviction）。
+   * 允许每个分片按需增长，恢复时不套用普通 LRU 容量上限。
+   */
+  static std::shared_ptr<GraphKVStore> CreateReliableKVStore(
+      size_t initial_capacity_per_shard = 64, size_t shard_count = 16);
+
+  /** 测试钩子：在 GraphRAG 线程池 worker 执行读取前触发，用于验证调用线程未持图锁 */
+  void setWorkerHookForTest(std::function<void()> hook);
+
+  /** 测试钩子：在 AddEdge 的指定中间阶段注入单次故障 */
+  enum class AddEdgeFailStage : uint8_t {
+    kNone,
+    kAfterEdgePut,
+    kMidAdjacencyUpdate,
+    kBeforeEdgeCountUpdate,
+  };
+  void setAddEdgeFailStageForTest(AddEdgeFailStage stage);
+
+  /** 校验邻接表、边计数与边记录是否一致；若不一致则标记 needsRepair 并返回 false */
+  bool VerifyDerivedState();
 
 
   /** 添加节点；若 node_id 已存在则覆盖 */
@@ -142,9 +219,33 @@ public:
   std::vector<float> GetNodeEmbedding(const std::string &node_id) const;
 
   /**
+   * 启用图层专属的余弦 HNSW 向量索引（仅覆盖本层 vec: 前缀键）。
+   * 由图层向底层 KV 注册命名索引，底层分片缓存本身不感知图前缀。
+   */
+  bool EnableVectorIndex(const GraphKVStore::AnnConfig &config);
+  bool EnableVectorIndex(size_t dim,
+                         size_t M = 16,
+                         size_t M0 = 32,
+                         size_t ef_construction = 200,
+                         size_t ef_search = 64,
+                         double compact_ratio = 0.3);
+
+  /** 关闭图层余弦 HNSW 向量索引，回退至逐分片精确扫描 */
+  void DisableVectorIndex();
+
+  /** 查询图层余弦 HNSW 向量索引是否已启用 */
+  bool IsVectorIndexEnabled() const;
+
+  /**
+   * 仅通过图层命名余弦 ANN 索引检索相似节点；未启用或维度不匹配时返回 std::nullopt。
+   */
+  std::optional<std::vector<std::pair<std::string, float>>> SearchSimilarNodesAnn(
+      const std::vector<float> &query_embedding, int top_k) const;
+
+  /**
    * 向量相似度检索（余弦相似度，AVX2 加速）
    *
-   * 遍历所有 vec: 前缀的 Key，找出与 query_embedding 最相似的 top_k 个节点。
+   * 优先使用图层命名余弦 ANN 索引，否则逐分片提取 vec: 候选并在锁外评分。
    * 返回值：{node_id, cosine_similarity}，按相似度降序排列。
    * 维度不匹配的节点会被跳过。
    */
@@ -194,18 +295,33 @@ public:
   void RebuildAdjacencyList();
 
 private:
-  std::shared_ptr<GraphKVStore> kv_; // 底层 KV 存储，所有图数据都在这里
+  friend class GraphContext;
+  std::shared_ptr<GraphContext> context_;
+  std::shared_ptr<GraphKVStore> kv_; // 底层 KV 存储（与 context_->kv() 相同）
 
   // 并发 BFS 线程池
   // n_threads <= 1 时为 nullptr，退化为串行
   std::unique_ptr<minkv::base::ThreadPool> thread_pool_;
 
+  // 测试钩子（仅用于并发测试在 worker 入口暂停）
+  mutable std::mutex worker_hook_mutex_;
+  std::function<void()> worker_hook_;
+  void invokeWorkerHookForTest() const;
+
+  std::atomic<AddEdgeFailStage> add_edge_fail_stage_ {AddEdgeFailStage::kNone};
+  void maybeFailAddEdgeForTest(AddEdgeFailStage stage);
+  void ensureNotNeedsRepairLocked() const;
 
   // 规则：node_id / label 中的 ':' 需要转义为 '\:'，防止 Key 解析歧义。
   // 例如 node_id="a:b" -> EscapeId 后变成 "a\:b"，拼出的 Key 不会被误分割。
 
   /** 对 id 中的 ':' 和 '\' 做转义 */
   static std::string EscapeId(const std::string &id);
+  static std::string UnescapeId(const std::string &escaped);
+  static bool ParseEdgeKey(const std::string &key,
+                           std::string &src_out,
+                           std::string &dst_out,
+                           std::string &label_out);
 
   /** 节点数据 Key：n:{node_id} */
   static std::string NodeKey(const std::string &node_id);
@@ -224,13 +340,26 @@ private:
   /** Embedding Key：vec:{node_id} */
   static std::string VecKey(const std::string &node_id);
 
+  static constexpr const char *kGraphVecIndexName = "graph:vec";
+  static constexpr const char *kVecPrefix = "vec:";
+
+  std::optional<std::vector<std::pair<std::string, float>>> SearchSimilarNodesAnnLocked(
+      const std::vector<float> &query_embedding, int top_k) const;
+
   /**
-   * @brief Exact scan over "vec:" keys (the pre-index implementation).
+   * @brief Exact scan over "vec:" keys (per-shard candidate extraction, lock-free
+   * scoring).
    *
-   * SearchSimilarNodes uses it whenever the cosine index is unavailable.
+   * SearchSimilarNodes uses it whenever the graph-owned cosine index is unavailable.
    */
   std::vector<std::pair<std::string, float>> SearchSimilarNodesExact(
       const std::vector<float> &query_embedding, int top_k) const;
+
+  void UpsertNode(const Node &node);
+
+  std::vector<Node> ExpandAndRankCandidates(const std::vector<std::string> &entry_ids,
+                                            int hop_depth,
+                                            bool use_parallel) const;
 
   /**
    * 边计数器 Key：ec:{src}:{dst}
@@ -245,9 +374,6 @@ private:
   /** 从 KV 读取邻接表并反序列化；Key 不存在时返回空列表 */
   std::vector<std::string> LoadAdjList(const std::string &kv_key) const;
 
-  /** 将邻接表序列化后写入 KV */
-  void SaveAdjList(const std::string &kv_key, const std::vector<std::string> &list);
-
   /** 向邻接表追加一个 id（自动去重） */
   void AdjListAdd(const std::string &kv_key, const std::string &id);
 
@@ -260,12 +386,6 @@ private:
    * 在 AddEdge 时调用。
    */
   void IncrementEdgeCount(const std::string &src, const std::string &dst);
-
-  /**
-   * 原子递减边计数器，返回递减后的值
-   * 在 DeleteEdge 时调用，返回 0 表示 (src,dst) 间已无其他边。
-   */
-  uint64_t DecrementEdgeCount(const std::string &src, const std::string &dst);
 };
 
 } // namespace graph

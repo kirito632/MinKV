@@ -7,10 +7,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -22,6 +25,7 @@
 #include <thread>
 #include <vector>
 
+#include "../base/async_logger.h"
 #include "../core/sharded_cache.h"
 #include "wal.h"
 
@@ -71,10 +75,6 @@ public:
     std::chrono::minutes check_interval {10}; // 检查间隔 (10分钟)
     bool auto_cleanup = true;                 // 自动清理旧文件
     int keep_snapshot_count = 3;              // 保留快照数量
-
-    // 性能调优配置
-    bool enable_compression = false;            // 快照压缩 (暂未实现)
-    size_t write_buffer_size = 4 * 1024 * 1024; // 写入缓冲区 (4MB)
   };
 
   /**
@@ -167,7 +167,6 @@ public:
 
     // 性能统计
     std::chrono::milliseconds avg_checkpoint_duration {0}; // 平均耗时
-    double compression_ratio = 1.0;                        // 压缩比例 (未来扩展)
     size_t total_disk_saved = 0;                           // 累计节省磁盘空间
   };
 
@@ -184,9 +183,43 @@ public:
    */
   void cleanup_old_snapshots();
 
+  /// 仅供测试按需覆盖单步文件原语（默认空函数走真实 POSIX 调用）。
+  struct SnapshotFileOps {
+    std::function<bool(int, const struct iovec *, int)> write_all;
+    std::function<int(int)> fsync_file;
+    std::function<int(int)> close_file;
+    std::function<int(const char *, const char *)> rename_file;
+    std::function<bool(const std::string &)> fsync_dir;
+  };
+
+  void set_snapshot_file_ops_for_test(SnapshotFileOps ops) {
+    std::lock_guard<std::mutex> lock(checkpoint_mutex_);
+    snapshot_file_ops_ = std::move(ops);
+  }
+
+  enum class RecoveryErrorKind { kNone, kAdmissionRejected, kRuntimeError };
+
+  /// 返回最近一次 recover_from_disk() 失败的诊断信息（例如分片超容详情）。
+  std::string last_recovery_error() const {
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    return last_recovery_error_;
+  }
+
+  /// 返回最近一次 recover_from_disk() 的错误分类，供门面区分逻辑拒绝与运行期故障。
+  RecoveryErrorKind last_recovery_error_kind() const {
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    return last_recovery_error_kind_;
+  }
+
 private:
   ShardedCache<K, V> *cache_;
   CheckpointConfig config_;
+
+  // 串行化检查点与恢复，避免并发 checkpoint 互相覆盖临时文件或交错清理 WAL。
+  std::mutex checkpoint_mutex_;
+  SnapshotFileOps snapshot_file_ops_;
+  std::string last_recovery_error_;
+  RecoveryErrorKind last_recovery_error_kind_ {RecoveryErrorKind::kNone};
 
   // 后台检查线程
   std::atomic<bool> background_running_ {false};
@@ -227,6 +260,8 @@ private:
   std::optional<uint64_t> parse_snapshot_lsn(const std::string &filename) const;
   uint32_t calculate_checksum(const SnapshotHeader &header) const;
   void background_checker_loop();
+  static bool writev_all_posix(int fd, const struct iovec *iov, int iovcnt);
+  static bool fsync_directory_posix(const std::string &dir_path);
   static int64_t current_time_ms();
 };
 
@@ -259,6 +294,7 @@ SimpleCheckpointManager<K, V>::~SimpleCheckpointManager() {
 
 template <typename K, typename V>
 bool SimpleCheckpointManager<K, V>::checkpoint_now() {
+  std::lock_guard<std::mutex> checkpoint_lock(checkpoint_mutex_);
   auto start_time = std::chrono::high_resolution_clock::now();
 
   std::cout << "[Checkpoint] Starting WAL-rotate checkpoint..." << std::endl;
@@ -268,8 +304,7 @@ bool SimpleCheckpointManager<K, V>::checkpoint_now() {
     std::string snapshot_file = get_snapshot_path(cut.snapshot_lsn);
 
     if (!write_snapshot_file(snapshot_file, cut.records, cut.snapshot_lsn)) {
-      std::cerr << "[Checkpoint] Failed to write snapshot file: " << snapshot_file
-                << std::endl;
+      LOG_ERROR << "[Checkpoint] Failed to write snapshot file: " << snapshot_file;
       return false;
     }
 
@@ -310,7 +345,10 @@ bool SimpleCheckpointManager<K, V>::checkpoint_now() {
     return true;
 
   } catch (const std::exception &e) {
-    std::cerr << "[Checkpoint] Exception: " << e.what() << std::endl;
+    LOG_ERROR << "[Checkpoint] Exception: " << e.what();
+    return false;
+  } catch (...) {
+    LOG_ERROR << "[Checkpoint] Unknown exception";
     return false;
   }
 }
@@ -415,7 +453,7 @@ void SimpleCheckpointManager<K, V>::background_checker_loop() {
         std::cout << "[BackgroundChecker] Automatic checkpoint completed successfully"
                   << std::endl;
       } else {
-        std::cerr << "[BackgroundChecker] Automatic checkpoint failed" << std::endl;
+        LOG_ERROR << "[BackgroundChecker] Automatic checkpoint failed";
       }
     }
   }
@@ -423,40 +461,56 @@ void SimpleCheckpointManager<K, V>::background_checker_loop() {
 
 template <typename K, typename V>
 bool SimpleCheckpointManager<K, V>::recover_from_disk() {
+  std::lock_guard<std::mutex> checkpoint_lock(checkpoint_mutex_);
   std::cout << "[Recovery] Starting recovery from disk..." << std::endl;
 
+  auto set_recovery_error = [this](const std::string &msg, RecoveryErrorKind kind) {
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    last_recovery_error_ = msg;
+    last_recovery_error_kind_ = kind;
+  };
+  set_recovery_error("", RecoveryErrorKind::kNone);
+
+  typename ShardedCache<K, V>::RecoveryGuard recovery_guard;
+  std::string admission_error;
+  const auto admission = cache_->begin_recovery(recovery_guard, &admission_error);
+  if (admission == ShardedCache<K, V>::RecoveryAdmissionStatus::kRejected) {
+    set_recovery_error(admission_error, RecoveryErrorKind::kAdmissionRejected);
+    LOG_ERROR << admission_error;
+    return false;
+  }
+  if (admission == ShardedCache<K, V>::RecoveryAdmissionStatus::kNoOp) {
+    return true;
+  }
+
   try {
-    // 1. 查找最新快照，读取数据和 snapshot_lsn
+    // 1. 查找最新快照，直接读入临时集合 staged（不触碰当前缓存）
     std::string latest_snapshot = find_latest_snapshot();
-    std::map<K, SnapshotRecord> snapshot_data;
+    std::map<K, SnapshotRecord> staged;
     uint64_t snapshot_lsn = 0;
 
     if (latest_snapshot.empty()) {
       std::cout << "[Recovery] No snapshot found, replaying full WAL from lsn=0"
                 << std::endl;
     } else {
-      if (!read_snapshot_file(latest_snapshot, snapshot_data, snapshot_lsn)) {
-        std::cerr << "[Recovery] Failed to read snapshot: " << latest_snapshot
-                  << std::endl;
+      if (!read_snapshot_file(latest_snapshot, staged, snapshot_lsn)) {
+        const std::string msg = "[Recovery] Failed to read snapshot: " + latest_snapshot;
+        set_recovery_error(msg, RecoveryErrorKind::kRuntimeError);
+        LOG_ERROR << msg;
         return false;
       }
-      std::cout << "[Recovery] Loaded " << snapshot_data.size()
+      std::cout << "[Recovery] Loaded " << staged.size()
                 << " records from snapshot, lsn=" << snapshot_lsn << std::endl;
-
-      // 2. 将快照数据写入 cache（不触发 WAL，直接写分片）
-      //    TTL 一并恢复：停机期间已过期的条目由 put_for_recovery 丢弃。
-      for (const auto &[key, record] : snapshot_data) {
-        cache_->put_for_recovery(key, record.value, record.expire_at_ms);
-      }
     }
 
-    // 3. 重放 snapshot_lsn 之后的 WAL 条目
-    auto entries = cache_->read_wal_after_lsn(snapshot_lsn);
-
-    // 文件顺序 != LSN 顺序：next_lsn() 是原子自增，而 WAL 入队在那之后才拿组
-    // 提交的锁，所以两个写线程可能拿到 5 和 6、却按 6,5 落盘。按文件顺序重放
-    // 会让 DELETE 被它本该覆盖的 PUT 抢先，删掉的 key 又活过来。LSN 是提交顺序，
-    // 重放必须按它排序。
+    // 2. 严格读取并按 LSN 排序 snapshot_lsn 之后的 WAL 条目（含活动文件尾部残片修复）
+    std::vector<db::LogEntry> entries;
+    std::string wal_error;
+    if (!cache_->read_wal_after_lsn_strict(
+            recovery_guard, snapshot_lsn, entries, &wal_error)) {
+      set_recovery_error(wal_error, RecoveryErrorKind::kRuntimeError);
+      return false;
+    }
     std::stable_sort(entries.begin(),
                      entries.end(),
                      [](const db::LogEntry &lhs, const db::LogEntry &rhs) {
@@ -467,45 +521,75 @@ bool SimpleCheckpointManager<K, V>::recover_from_disk() {
               << " WAL entries after lsn=" << snapshot_lsn << std::endl;
 
     uint64_t max_lsn = snapshot_lsn;
-    size_t recovered = 0, errors = 0;
+    size_t replayed = 0;
+    size_t peak_staged_entries = staged.size();
+    const ttl::WallTimePoint replay_wall_now = ttl::wall_now();
 
+    // 3. 重放到临时集合：禁止业务回调、普通 LRU 淘汰及追加 WAL
     for (const auto &entry : entries) {
-      try {
-        if (entry.op == db::LogEntry::PUT) {
-          K key = Serializer<K>::deserialize(entry.key);
-          V value = Serializer<V>::deserialize(entry.value);
-          cache_->put_for_recovery(key, value, entry.expire_at_ms);
-          recovered++;
-        } else if (entry.op == db::LogEntry::DELETE) {
-          K key = Serializer<K>::deserialize(entry.key);
-          cache_->remove_for_recovery(key);
-          recovered++;
-        } else if (entry.op == db::LogEntry::CLEAR) {
-          // 逻辑清空：丢弃此前从快照和更早 WAL 恢复出来的全部内容。
-          cache_->clear_for_recovery();
-          recovered++;
+      if (entry.op == db::LogEntry::PUT) {
+        K key = Serializer<K>::deserialize(entry.key);
+        V value = Serializer<V>::deserialize(entry.value);
+        if (entry.expire_at_ms != 0 &&
+            ttl::is_wall_expired(entry.expire_at_ms, replay_wall_now)) {
+          // 已过期的 PUT 必须删除同键旧版本，防止旧值复活。
+          staged.erase(key);
+        } else {
+          staged[std::move(key)] = SnapshotRecord {std::move(value), entry.expire_at_ms};
         }
-        if (entry.lsn > max_lsn)
-          max_lsn = entry.lsn;
-      } catch (const std::exception &e) {
-        errors++;
-        std::cerr << "[Recovery] Failed to replay entry lsn=" << entry.lsn << ": "
-                  << e.what() << std::endl;
+        replayed++;
+      } else if (entry.op == db::LogEntry::DELETE) {
+        K key = Serializer<K>::deserialize(entry.key);
+        staged.erase(key);
+        replayed++;
+      } else if (entry.op == db::LogEntry::CLEAR) {
+        staged.clear();
+        replayed++;
+      }
+      if (entry.lsn > max_lsn) {
+        max_lsn = entry.lsn;
+      }
+      if (staged.size() > peak_staged_entries) {
+        peak_staged_entries = staged.size();
       }
     }
 
-    // 4. 恢复 global_lsn_，避免新写入与已恢复的 LSN 冲突
-    cache_->reset_lsn(max_lsn + 1);
+    // 4. 结束时再按当前高精度墙钟过滤过期项
+    const ttl::WallTimePoint publish_wall_now = ttl::wall_now();
+    std::vector<std::pair<K, SnapshotRecord>> live_records;
+    live_records.reserve(staged.size());
+    for (auto &[key, rec] : staged) {
+      if (rec.expire_at_ms != 0 &&
+          ttl::is_wall_expired(rec.expire_at_ms, publish_wall_now)) {
+        continue;
+      }
+      live_records.emplace_back(key, std::move(rec));
+    }
 
-    std::cout << "[Recovery] Completed: " << recovered << " entries replayed, " << errors
-              << " errors, next_lsn=" << (max_lsn + 1) << std::endl;
+    const size_t approx_peak_bytes =
+        peak_staged_entries * (sizeof(K) + sizeof(SnapshotRecord) + 48);
+
+    // 5. 检查容量并原子发布状态与下一 LSN；失败时原样保留原缓存状态
+    std::string publish_error;
+    if (!cache_->publish_recovered_state(
+            live_records, max_lsn + 1, &publish_error, recovery_guard)) {
+      set_recovery_error(publish_error, RecoveryErrorKind::kRuntimeError);
+      return false;
+    }
+
+    std::cout << "[Recovery] Completed: " << replayed << " entries replayed"
+              << ", peak_staged_entries=" << peak_staged_entries
+              << ", approx_peak_bytes=" << approx_peak_bytes
+              << ", next_lsn=" << (max_lsn + 1) << std::endl;
     std::cout << "[Recovery] Final cache size: " << cache_->size() << " records"
               << std::endl;
 
     return true;
 
   } catch (const std::exception &e) {
-    std::cerr << "[Recovery] Exception: " << e.what() << std::endl;
+    const std::string msg = std::string("[Recovery] Exception: ") + e.what();
+    set_recovery_error(msg, RecoveryErrorKind::kRuntimeError);
+    LOG_ERROR << msg;
     return false;
   }
 }
@@ -574,7 +658,7 @@ void SimpleCheckpointManager<K, V>::cleanup_old_snapshots() {
     }
 
   } catch (const std::exception &e) {
-    std::cerr << "[Cleanup] Exception during cleanup: " << e.what() << std::endl;
+    LOG_ERROR << "[Cleanup] Exception during cleanup: " << e.what();
   }
 }
 
@@ -594,32 +678,87 @@ std::string SimpleCheckpointManager<K, V>::get_snapshots_dir() const {
 }
 
 template <typename K, typename V>
+bool SimpleCheckpointManager<K, V>::writev_all_posix(int fd,
+                                                     const struct iovec *iov,
+                                                     int iovcnt) {
+  std::vector<struct iovec> remaining(iov, iov + iovcnt);
+  size_t idx = 0;
+  while (idx < remaining.size()) {
+    if (remaining[idx].iov_len == 0) {
+      ++idx;
+      continue;
+    }
+    ssize_t written =
+        ::writev(fd, remaining.data() + idx, static_cast<int>(remaining.size() - idx));
+    if (written < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+    if (written == 0) {
+      return false;
+    }
+    size_t advance = static_cast<size_t>(written);
+    while (idx < remaining.size() && advance > 0) {
+      if (advance >= remaining[idx].iov_len) {
+        advance -= remaining[idx].iov_len;
+        ++idx;
+      } else {
+        remaining[idx].iov_base = static_cast<char *>(remaining[idx].iov_base) + advance;
+        remaining[idx].iov_len -= advance;
+        advance = 0;
+      }
+    }
+  }
+  return true;
+}
+
+template <typename K, typename V>
+bool SimpleCheckpointManager<K, V>::fsync_directory_posix(const std::string &dir_path) {
+  int dir_fd = ::open(dir_path.c_str(), O_RDONLY | O_DIRECTORY);
+  if (dir_fd < 0) {
+    return false;
+  }
+  int sync_rc = ::fsync(dir_fd);
+  int close_rc = ::close(dir_fd);
+  return sync_rc == 0 && close_rc == 0;
+}
+
+template <typename K, typename V>
 bool SimpleCheckpointManager<K, V>::write_snapshot_file(
     const std::string &filepath,
     const std::vector<std::pair<K, typename SimpleCheckpointManager<K, V>::SnapshotRecord>>
         &data,
     uint64_t wal_lsn) {
-  // 先写临时文件，写完后 rename() 到正式路径。
-  // rename() 在 Linux 上是原子操作（POSIX 保证），确保即使写入过程中宕机，
-  // 也不会产生损坏的快照文件：要么旧快照完整保留，要么新快照完整替换。
+  // 先写临时文件，写完后 fsync -> close -> 同目录 rename -> 父目录 fsync。
+  // 任一步失败均返回 false 且禁止清理 WAL。
   const std::string tmp_filepath = filepath + ".tmp";
 
-  // 清理可能残留的上次失败的临时文件
-  std::filesystem::remove(tmp_filepath);
+  std::error_code remove_ec;
+  std::filesystem::remove(tmp_filepath, remove_ec);
 
-  // 使用 raw fd + writev 替代 ofstream，减少系统调用次数
   int fd = ::open(tmp_filepath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
   if (fd < 0) {
-    std::cerr << "[Snapshot] Failed to create tmp file: " << tmp_filepath
-              << ", error: " << std::strerror(errno) << std::endl;
+    LOG_ERROR << "[Snapshot] Failed to create tmp file: " << tmp_filepath
+              << ", error: " << std::strerror(errno);
     return false;
   }
 
-  auto close_fd = [&]() {
+  auto write_all = [&](const struct iovec *iov, int iovcnt) -> bool {
+    if (snapshot_file_ops_.write_all) {
+      return snapshot_file_ops_.write_all(fd, iov, iovcnt);
+    }
+    return writev_all_posix(fd, iov, iovcnt);
+  };
+
+  auto cleanup_tmp = [&]() {
     if (fd >= 0) {
       ::close(fd);
       fd = -1;
     }
+    std::error_code ec;
+    std::filesystem::remove(tmp_filepath, ec);
   };
 
   try {
@@ -631,14 +770,13 @@ bool SimpleCheckpointManager<K, V>::write_snapshot_file(
     header.timestamp = static_cast<uint64_t>(current_time_ms());
     header.checksum = calculate_checksum(header);
 
-    // 写入头部（单次系统调用）
+    // 写入头部
     struct iovec header_iov;
     header_iov.iov_base = &header;
     header_iov.iov_len = sizeof(header);
-    if (::writev(fd, &header_iov, 1) != static_cast<ssize_t>(sizeof(header))) {
-      std::cerr << "[Snapshot] Failed to write header" << std::endl;
-      close_fd();
-      std::filesystem::remove(tmp_filepath);
+    if (!write_all(&header_iov, 1)) {
+      LOG_ERROR << "[Snapshot] Failed to write header";
+      cleanup_tmp();
       return false;
     }
 
@@ -646,8 +784,6 @@ bool SimpleCheckpointManager<K, V>::write_snapshot_file(
               << std::endl;
 
     // 每个 KV 对用 5 个 iovec 片段一次写入
-    // iov[0]: key_len(4B), iov[1]: key, iov[2]: value_len(4B), iov[3]: value,
-    // iov[4]: expire_at(8B)
     struct iovec iov[5];
     size_t written_count = 0;
     for (const auto &[key, record] : data) {
@@ -669,13 +805,9 @@ bool SimpleCheckpointManager<K, V>::write_snapshot_file(
       iov[4].iov_base = &expire_at_ms;
       iov[4].iov_len = sizeof(expire_at_ms);
 
-      // 一次 writev 写入 5 个片段
-      ssize_t total = key_len + value_len + sizeof(key_len) + sizeof(value_len) +
-                      sizeof(expire_at_ms);
-      if (::writev(fd, iov, 5) != total) {
-        std::cerr << "[Snapshot] writev failed at record " << written_count << std::endl;
-        close_fd();
-        std::filesystem::remove(tmp_filepath);
+      if (!write_all(iov, 5)) {
+        LOG_ERROR << "[Snapshot] writev failed at record " << written_count;
+        cleanup_tmp();
         return false;
       }
 
@@ -686,26 +818,56 @@ bool SimpleCheckpointManager<K, V>::write_snapshot_file(
       }
     }
 
-    // fsync 确保数据落盘后再 rename
-    if (::fsync(fd) != 0) {
-      std::cerr << "[Snapshot] fsync failed, aborting atomic rename" << std::endl;
-      close_fd();
-      std::filesystem::remove(tmp_filepath);
+    // 1. fsync 确保数据落盘后再 close / rename
+    const int fsync_rc =
+        snapshot_file_ops_.fsync_file ? snapshot_file_ops_.fsync_file(fd) : ::fsync(fd);
+    if (fsync_rc != 0) {
+      LOG_ERROR << "[Snapshot] fsync failed, aborting atomic rename";
+      cleanup_tmp();
       return false;
     }
-    close_fd();
 
-    // rename() 是原子操作
-    std::filesystem::rename(tmp_filepath, filepath);
+    // 2. 显式检查 close 返回值
+    const int fd_to_close = fd;
+    fd = -1;
+    const int close_rc = snapshot_file_ops_.close_file
+                           ? snapshot_file_ops_.close_file(fd_to_close)
+                           : ::close(fd_to_close);
+    if (close_rc != 0) {
+      LOG_ERROR << "[Snapshot] close failed, aborting atomic rename";
+      cleanup_tmp();
+      return false;
+    }
+
+    // 3. 同目录原子 rename
+    const int rename_rc =
+        snapshot_file_ops_.rename_file
+            ? snapshot_file_ops_.rename_file(tmp_filepath.c_str(), filepath.c_str())
+            : ::rename(tmp_filepath.c_str(), filepath.c_str());
+    if (rename_rc != 0) {
+      LOG_ERROR << "[Snapshot] rename failed: " << std::strerror(errno);
+      cleanup_tmp();
+      return false;
+    }
+
+    // 4. 同步父目录，确保目录项持久化；此时 rename 已生效，不能假定旧文件名仍在，
+    //    失败时只返回 false 并保留 WAL。
+    const std::string parent_dir = std::filesystem::path(filepath).parent_path().string();
+    const bool dir_synced = snapshot_file_ops_.fsync_dir
+                              ? snapshot_file_ops_.fsync_dir(parent_dir)
+                              : fsync_directory_posix(parent_dir);
+    if (!dir_synced) {
+      LOG_ERROR << "[Snapshot] parent directory fsync failed: " << parent_dir;
+      return false;
+    }
 
     std::cout << "[Snapshot] Atomically renamed tmp -> " << filepath << " ("
               << written_count << " records)" << std::endl;
     return true;
 
   } catch (const std::exception &e) {
-    std::cerr << "[Snapshot] Write error: " << e.what() << std::endl;
-    close_fd();
-    std::filesystem::remove(tmp_filepath);
+    LOG_ERROR << "[Snapshot] Write error: " << e.what();
+    cleanup_tmp();
     return false;
   }
 }
@@ -718,8 +880,8 @@ bool SimpleCheckpointManager<K, V>::read_snapshot_file(
   // 使用 raw fd + preadv 替代 ifstream，减少系统调用
   int fd = ::open(filepath.c_str(), O_RDONLY);
   if (fd < 0) {
-    std::cerr << "[Snapshot] Failed to open file: " << filepath
-              << ", error: " << std::strerror(errno) << std::endl;
+    LOG_ERROR << "[Snapshot] Failed to open file: " << filepath
+              << ", error: " << std::strerror(errno);
     return false;
   }
 
@@ -737,21 +899,21 @@ bool SimpleCheckpointManager<K, V>::read_snapshot_file(
     header_iov.iov_base = &header;
     header_iov.iov_len = sizeof(header);
     if (::preadv(fd, &header_iov, 1, 0) != static_cast<ssize_t>(sizeof(header))) {
-      std::cerr << "[Snapshot] Failed to read header" << std::endl;
+      LOG_ERROR << "[Snapshot] Failed to read header";
       close_fd();
       return false;
     }
 
     // 验证魔数
     if (std::string(header.magic, 4) != "MKVS") {
-      std::cerr << "[Snapshot] Invalid magic number" << std::endl;
+      LOG_ERROR << "[Snapshot] Invalid magic number";
       close_fd();
       return false;
     }
 
     // 验证版本（v1 无过期时间，v2 起每条记录带 8 字节绝对过期时间）
     if (header.version != 1 && header.version != 2) {
-      std::cerr << "[Snapshot] Unsupported version: " << header.version << std::endl;
+      LOG_ERROR << "[Snapshot] Unsupported version: " << header.version;
       close_fd();
       return false;
     }
@@ -761,8 +923,8 @@ bool SimpleCheckpointManager<K, V>::read_snapshot_file(
     header.checksum = 0;
     uint32_t actual_checksum = calculate_checksum(header);
     if (expected_checksum != actual_checksum) {
-      std::cerr << "[Snapshot] Header checksum mismatch: expected " << expected_checksum
-                << ", got " << actual_checksum << std::endl;
+      LOG_ERROR << "[Snapshot] Header checksum mismatch: expected " << expected_checksum
+                << ", got " << actual_checksum;
       close_fd();
       return false;
     }
@@ -781,7 +943,7 @@ bool SimpleCheckpointManager<K, V>::read_snapshot_file(
       uint32_t key_len = 0;
       if (::pread(fd, &key_len, sizeof(key_len), file_offset) !=
           static_cast<ssize_t>(sizeof(key_len))) {
-        std::cerr << "[Snapshot] Failed to read key length at record " << i << std::endl;
+        LOG_ERROR << "[Snapshot] Failed to read key length at record " << i;
         close_fd();
         return false;
       }
@@ -790,7 +952,7 @@ bool SimpleCheckpointManager<K, V>::read_snapshot_file(
       std::string key_str(key_len, '\0');
       if (key_len > 0 && ::pread(fd, key_str.data(), key_len, file_offset) !=
                              static_cast<ssize_t>(key_len)) {
-        std::cerr << "[Snapshot] Failed to read key bytes at record " << i << std::endl;
+        LOG_ERROR << "[Snapshot] Failed to read key bytes at record " << i;
         close_fd();
         return false;
       }
@@ -799,8 +961,7 @@ bool SimpleCheckpointManager<K, V>::read_snapshot_file(
       uint32_t value_len = 0;
       if (::pread(fd, &value_len, sizeof(value_len), file_offset) !=
           static_cast<ssize_t>(sizeof(value_len))) {
-        std::cerr << "[Snapshot] Failed to read value length at record " << i
-                  << std::endl;
+        LOG_ERROR << "[Snapshot] Failed to read value length at record " << i;
         close_fd();
         return false;
       }
@@ -809,7 +970,7 @@ bool SimpleCheckpointManager<K, V>::read_snapshot_file(
       std::string value_str(value_len, '\0');
       if (value_len > 0 && ::pread(fd, value_str.data(), value_len, file_offset) !=
                                static_cast<ssize_t>(value_len)) {
-        std::cerr << "[Snapshot] Failed to read value bytes at record " << i << std::endl;
+        LOG_ERROR << "[Snapshot] Failed to read value bytes at record " << i;
         close_fd();
         return false;
       }
@@ -819,7 +980,7 @@ bool SimpleCheckpointManager<K, V>::read_snapshot_file(
       if (header.version >= 2) {
         if (::pread(fd, &expire_at_ms, sizeof(expire_at_ms), file_offset) !=
             static_cast<ssize_t>(sizeof(expire_at_ms))) {
-          std::cerr << "[Snapshot] Failed to read expiry at record " << i << std::endl;
+          LOG_ERROR << "[Snapshot] Failed to read expiry at record " << i;
           close_fd();
           return false;
         }
@@ -845,7 +1006,7 @@ bool SimpleCheckpointManager<K, V>::read_snapshot_file(
     return true;
 
   } catch (const std::exception &e) {
-    std::cerr << "[Snapshot] Read error: " << e.what() << std::endl;
+    LOG_ERROR << "[Snapshot] Read error: " << e.what();
     close_fd();
     return false;
   }
@@ -875,23 +1036,15 @@ template <typename K, typename V>
 std::vector<std::string> SimpleCheckpointManager<K, V>::list_snapshot_files() const {
   std::vector<std::string> files;
 
-  try {
-    std::string snapshots_dir = get_snapshots_dir();
-
-    if (!std::filesystem::exists(snapshots_dir)) {
-      return files;
-    }
-
-    for (const auto &entry : std::filesystem::directory_iterator(snapshots_dir)) {
-      if (entry.is_regular_file()) {
-        std::string filename = entry.path().filename().string();
-        if (parse_snapshot_lsn(filename).has_value()) {
-          files.push_back(filename);
-        }
+  // A partial directory listing cannot safely select a recovery snapshot.
+  const auto dir = get_snapshots_dir();
+  if (std::filesystem::exists(dir)) {
+    for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+      const auto name = entry.path().filename().string();
+      if (parse_snapshot_lsn(name).has_value() && entry.is_regular_file()) {
+        files.push_back(name);
       }
     }
-  } catch (const std::exception &e) {
-    std::cerr << "[Snapshot] Error listing files: " << e.what() << std::endl;
   }
 
   return files;

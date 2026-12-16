@@ -23,6 +23,8 @@
 #include <vector>
 
 #include "core/sharded_cache.h"
+#include "persistence/checkpoint_manager.h"
+#include "test_temp_dir.h"
 
 // CHECK() vanishes under -DNDEBUG, and these tests establish their
 // preconditions by calling into the cache inside it. CHECK always evaluates, so
@@ -464,6 +466,367 @@ int main() {
     CHECK(cache.ann_stats().empty()); // and no half-built instance is visible
     // The cache still answers, through the exact path.
     CHECK(cache.vectorSearchScored(random_vector(gen, kDim, 1.0f), 5, 0).size() == 5);
+  }
+
+  // ---------------------------------------------------------------
+  // 10. T14: ShardedCache must NOT hardcode graph "vec:" prefix.
+  // ---------------------------------------------------------------
+  {
+    constexpr size_t kDim = 8;
+    const std::string raw_vec_bytes =
+        VectorOps::Serialize(std::vector<float>(kDim, 1.0f));
+
+    Cache cache(128, 4);
+    Cache::AnnConfig config;
+    config.dim = kDim;
+    CHECK(cache.enable_ann_index(config));
+    // Only the single requested primary index exists (no hidden graph cosine index).
+    CHECK(cache.ann_stats().size() == 1);
+
+    // Plain put with "vec:" prefix must NOT be auto-indexed into the generic L2 index.
+    cache.put("vec:node1", raw_vec_bytes);
+    CHECK(cache.ann_stats()[0].live == 0);
+
+    // Explicit vectorPut enters the primary index as expected.
+    cache.vectorPut("typed:v1", std::vector<float>(kDim, 1.0f));
+    CHECK(cache.ann_stats()[0].live == 1);
+
+    // An upper layer can independently register a named cosine index for "vec:".
+    Cache::AnnConfig graph_cfg;
+    graph_cfg.dim = kDim;
+    graph_cfg.key_prefix = "vec:";
+    graph_cfg.metric = minkv::vector::AnnMetric::COSINE;
+    CHECK(cache.enable_named_ann_index("graph:vec", graph_cfg));
+    CHECK(cache.named_ann_enabled("graph:vec"));
+    CHECK(cache.ann_stats().size() == 2);
+
+    auto graph_hits =
+        cache.search_named_ann_index("graph:vec", std::vector<float>(kDim, 1.0f), 5);
+    CHECK(graph_hits.has_value() && graph_hits->size() == 1 &&
+          graph_hits->front().first == "vec:node1");
+
+    // Removing the key removes it from the named index too (no deleted keys returned).
+    CHECK(cache.remove("vec:node1"));
+    auto after_del =
+        cache.search_named_ann_index("graph:vec", std::vector<float>(kDim, 1.0f), 5);
+    CHECK(after_del.has_value() && after_del->empty());
+
+    cache.disable_named_ann_index("graph:vec");
+    CHECK(!cache.named_ann_enabled("graph:vec"));
+    CHECK(cache.ann_stats().size() == 1);
+    std::printf("%-22s sharded layer is prefix-agnostic\n", "t14-no-graph-prefix");
+  }
+
+  // ---------------------------------------------------------------
+  // 11. T14: Same-length plain string vs prefixed exact/ANN parity & dim mismatch.
+  // ---------------------------------------------------------------
+  {
+    constexpr size_t kDim = 8;
+    Cache cache(256, 4);
+    const std::vector<float> target(kDim, 1.0f);
+    const std::string target_bytes = VectorOps::Serialize(target);
+
+    // Same-length plain strings outside "emb:" namespace (identical bytes to target!).
+    for (int i = 0; i < 20; ++i) {
+      cache.put("plain:" + std::to_string(i), target_bytes);
+    }
+    // Prefixed vectors of dim 8 and dim 12.
+    std::vector<std::pair<std::string, float>> ref_scores;
+    for (int i = 0; i < 30; ++i) {
+      std::vector<float> v(kDim, 1.0f + 0.1f * static_cast<float>(i));
+      const std::string k = "emb:" + std::to_string(i);
+      cache.vectorPut(k, v);
+      ref_scores.emplace_back(k,
+                              VectorOps::L2DistanceSquare(target.data(), v.data(), kDim));
+    }
+    for (int i = 0; i < 10; ++i) {
+      cache.vectorPut("emb:d12:" + std::to_string(i), std::vector<float>(12, 0.5f));
+    }
+    std::sort(ref_scores.begin(), ref_scores.end(), [](const auto &a, const auto &b) {
+      return a.second < b.second;
+    });
+
+    // Per-shard exact search with prefix matches reference scan and excludes "plain:*".
+    const auto exact_keys = cache.vectorSearchExact(target, 5, "emb:");
+    CHECK(exact_keys.size() == 5);
+    for (size_t i = 0; i < 5; ++i) {
+      CHECK(exact_keys[i] == ref_scores[i].first);
+      CHECK(exact_keys[i].rfind("emb:", 0) == 0);
+    }
+
+    // Enable prefixed ANN index: both ANN and exact fallback exclude "plain:*".
+    Cache::AnnConfig cfg;
+    cfg.dim = kDim;
+    cfg.key_prefix = "emb:";
+    CHECK(cache.enable_ann_index(cfg));
+
+    const auto ann_hits = cache.vectorSearchScored(target, 5, 64, false);
+    const auto exact_hits = cache.vectorSearchScored(target, 5, 64, true);
+    CHECK(ann_hits.size() == 5 && exact_hits.size() == 5);
+    for (size_t i = 0; i < 5; ++i) {
+      CHECK(ann_hits[i].first == ref_scores[i].first);
+      CHECK(exact_hits[i].first == ref_scores[i].first);
+    }
+
+    // Dimension mismatch falls back to exact scan while still respecting "emb:".
+    const auto dim12_hits = cache.vectorSearchScored(std::vector<float>(12, 0.5f), 5, 64);
+    CHECK(dim12_hits.size() == 5);
+    for (const auto &hit : dim12_hits) {
+      CHECK(hit.first.rfind("emb:d12:", 0) == 0);
+    }
+    std::printf("%-22s exact/ANN match reference, plain blobs excluded\n",
+                "t14-same-len-exact");
+  }
+
+  // ---------------------------------------------------------------
+  // 12. T14: Recovery rebuilds raw-byte vectors & excludes expired/deleted keys.
+  // ---------------------------------------------------------------
+  {
+    constexpr size_t kDim = 8;
+    minkv_test::ScopedTempDir tmp("minkv_t14_recovery");
+    const std::string data_dir = tmp.child("data");
+    const std::vector<float> q(kDim, 2.0f);
+
+    {
+      Cache cache(128, 4);
+      cache.enable_persistence(data_dir, 10);
+      minkv::db::SimpleCheckpointManager<std::string, std::string>::CheckpointConfig
+          cp_cfg;
+      cp_cfg.data_dir = data_dir;
+      minkv::db::SimpleCheckpointManager<std::string, std::string> cp(&cache, cp_cfg);
+
+      // Persist raw-byte vectors + an expiring vector + a removed vector + plain blob.
+      cache.put("emb:keep1", VectorOps::Serialize(std::vector<float>(kDim, 2.0f)));
+      cache.put("emb:keep2", VectorOps::Serialize(std::vector<float>(kDim, 2.5f)));
+      cache.put("emb:exp", VectorOps::Serialize(std::vector<float>(kDim, 2.0f)), 25);
+      cache.put("emb:del", VectorOps::Serialize(std::vector<float>(kDim, 2.0f)));
+      cache.put("plain:blob", VectorOps::Serialize(std::vector<float>(kDim, 2.0f)));
+      CHECK(cache.remove("emb:del"));
+      CHECK(cp.checkpoint_now());
+      cache.disable_persistence();
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+    {
+      Cache recovered(128, 4);
+      Cache::AnnConfig cfg;
+      cfg.dim = kDim;
+      cfg.key_prefix = "emb:";
+      CHECK(recovered.enable_ann_index(cfg));
+
+      recovered.enable_persistence(data_dir, 10);
+      minkv::db::SimpleCheckpointManager<std::string, std::string>::CheckpointConfig
+          cp_cfg;
+      cp_cfg.data_dir = data_dir;
+      minkv::db::SimpleCheckpointManager<std::string, std::string> cp(&recovered, cp_cfg);
+      CHECK(cp.recover_from_disk());
+
+      const auto hits = recovered.vectorSearchScored(q, 5, 64, false);
+      CHECK(hits.size() == 2);
+      CHECK(hits[0].first == "emb:keep1");
+      CHECK(hits[1].first == "emb:keep2");
+      CHECK(recovered.ann_stats().size() == 1 && recovered.ann_stats()[0].live == 2);
+      recovered.disable_persistence();
+    }
+    std::printf("%-22s raw-byte recovery excludes expired/deleted/plain\n",
+                "t14-recovery");
+  }
+
+  // ---------------------------------------------------------------
+  // 13. T14: Concurrent index enable/disable with readers & writers.
+  // ---------------------------------------------------------------
+  {
+    constexpr size_t kDim = 8;
+    Cache cache(256, 4);
+    for (int i = 0; i < 64; ++i) {
+      cache.vectorPut("c" + std::to_string(i), random_vector(gen, kDim, 1.0f));
+    }
+
+    std::atomic<bool> stop {false};
+    std::thread toggler([&]() {
+      Cache::AnnConfig cfg;
+      cfg.dim = kDim;
+      for (int i = 0; i < 20; ++i) {
+        (void)cache.enable_ann_index(cfg);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        cache.disable_ann_index();
+      }
+      stop.store(true, std::memory_order_release);
+    });
+
+    std::thread writer([&]() {
+      std::mt19937 lgen(777);
+      int idx = 0;
+      while (!stop.load(std::memory_order_acquire)) {
+        const std::string k = "c" + std::to_string(idx % 64);
+        if (idx % 5 == 0) {
+          cache.remove(k);
+        } else {
+          cache.vectorPut(k, random_vector(lgen, kDim, 1.0f));
+        }
+        ++idx;
+      }
+    });
+
+    std::thread reader([&]() {
+      std::mt19937 lgen(999);
+      while (!stop.load(std::memory_order_acquire)) {
+        const auto q = random_vector(lgen, kDim, 1.0f);
+        const auto res = cache.vectorSearchScored(q, 5, 32, false);
+        CHECK(res.size() <= 5);
+      }
+    });
+
+    toggler.join();
+    writer.join();
+    reader.join();
+
+    // After quiescing, enable succeeds and returns zero deleted keys.
+    Cache::AnnConfig cfg;
+    cfg.dim = kDim;
+    CHECK(cache.enable_ann_index(cfg));
+    assert_no_ghost(cache, random_vector(gen, kDim, 1.0f), 10);
+    std::printf("%-22s concurrent enable/disable safe\n", "t14-toggle-race");
+  }
+
+  // ---------------------------------------------------------------
+  // 14. T02/V3.1-V3.2: Single notification per vectorPut / put / update_in_place.
+  // ---------------------------------------------------------------
+  {
+    // V3.1: compact_ratio=0.99 prevents auto-compaction from hiding a duplicate upsert.
+    {
+      Cache cache(64, 4);
+      Cache::AnnConfig primary_cfg;
+      primary_cfg.dim = 2;
+      primary_cfg.compact_ratio = 0.99;
+      CHECK(cache.enable_ann_index(primary_cfg));
+
+      Cache::AnnConfig named_cfg;
+      named_cfg.dim = 2;
+      named_cfg.key_prefix = "emb:";
+      named_cfg.compact_ratio = 0.99;
+      CHECK(cache.enable_named_ann_index("emb", named_cfg));
+
+      cache.vectorPut("emb:k", {1.0f, 2.0f});
+      const auto stats1 = cache.ann_stats();
+      CHECK(stats1.size() == 2);
+      const auto &p1 = stats1[0];
+      const auto &n1 = stats1[1];
+      std::printf("%-22s after first vectorPut: primary=(%zu,%zu) named=(%zu,%zu)\n",
+                  "t02-single-notify",
+                  p1.live,
+                  p1.tombstones,
+                  n1.live,
+                  n1.tombstones);
+      CHECK(p1.live == 1 && p1.tombstones == 0);
+      CHECK(n1.live == 1 && n1.tombstones == 0);
+
+      // V3.2: Overwriting the same key once adds exactly one tombstone per slot.
+      cache.vectorPut("emb:k", {3.0f, 4.0f});
+      const auto stats2 = cache.ann_stats();
+      CHECK(stats2.size() == 2);
+      const auto &p2 = stats2[0];
+      const auto &n2 = stats2[1];
+      CHECK(p2.live == 1 && p2.tombstones == 1);
+      CHECK(n2.live == 1 && n2.tombstones == 1);
+    }
+
+    // V3.2: Plain put and update_in_place update only matching prefixed slot, never
+    // unprefixed primary slot; non-matching keys enter neither.
+    {
+      Cache cache(64, 4);
+      Cache::AnnConfig primary_cfg;
+      primary_cfg.dim = 2;
+      primary_cfg.compact_ratio = 0.99;
+      CHECK(cache.enable_ann_index(primary_cfg));
+
+      Cache::AnnConfig named_cfg;
+      named_cfg.dim = 2;
+      named_cfg.key_prefix = "emb:";
+      named_cfg.compact_ratio = 0.99;
+      CHECK(cache.enable_named_ann_index("emb", named_cfg));
+
+      const std::string raw1 = VectorOps::Serialize({1.0f, 2.0f});
+      const std::string raw2 = VectorOps::Serialize({3.0f, 4.0f});
+      cache.put("emb:p", raw1);
+      cache.update_in_place("emb:u",
+                            [&](const std::optional<std::string> &) { return raw2; });
+      cache.put("other:p", raw1);
+
+      const auto stats = cache.ann_stats();
+      CHECK(stats.size() == 2);
+      const auto &p = stats[0];
+      const auto &n = stats[1];
+      CHECK(p.live == 0 && p.tombstones == 0);
+      CHECK(n.live == 2 && n.tombstones == 0);
+      std::printf("%-22s plain put/update_in_place routing verified\n",
+                  "t02-plain-routing");
+    }
+  }
+
+  // ---------------------------------------------------------------
+  // 15. T02/V3.3: Concurrent same-key same-dim overwrite observation (no ghost guarantee).
+  // ---------------------------------------------------------------
+  {
+    constexpr size_t kDim = 4;
+    Cache cache(256, 4);
+    Cache::AnnConfig cfg;
+    cfg.dim = kDim;
+    CHECK(cache.enable_ann_index(cfg));
+
+    // Populate background vectors far from both endpoints so candidate recall is
+    // observable.
+    for (int i = 0; i < 64; ++i) {
+      cache.vectorPut("bg:" + std::to_string(i),
+                      {50.0f + static_cast<float>(i), 50.0f, 50.0f, 50.0f});
+    }
+
+    const std::vector<float> v_old {0.0f, 0.0f, 0.0f, 0.0f};
+    const std::vector<float> v_new {100.0f, 100.0f, 100.0f, 100.0f};
+    size_t recall_hits = 0;
+    size_t recall_misses = 0;
+    constexpr int kRounds = 40;
+
+    for (int r = 0; r < kRounds; ++r) {
+      std::atomic<bool> go {false};
+      std::thread t1([&]() {
+        while (!go.load(std::memory_order_acquire)) {
+        }
+        cache.vectorPut("hot:key", v_old);
+      });
+      std::thread t2([&]() {
+        while (!go.load(std::memory_order_acquire)) {
+        }
+        cache.vectorPut("hot:key", v_new);
+      });
+      go.store(true, std::memory_order_release);
+      t1.join();
+      t2.join();
+
+      const auto live_vec = cache.vectorGet("hot:key");
+      CHECK(live_vec.size() == kDim);
+      const auto exact = cache.vectorSearchScored(live_vec, 1, 64, true);
+      const auto ann = cache.vectorSearchScored(live_vec, 1, 64, false);
+      CHECK(!exact.empty() && exact.front().first == "hot:key");
+      if (!ann.empty() && ann.front().first == "hot:key") {
+        ++recall_hits;
+      } else {
+        ++recall_misses;
+      }
+    }
+
+    // Delete and verify zero ghost nodes.
+    CHECK(cache.remove("hot:key"));
+    assert_no_ghost(cache, v_old, 5);
+    assert_no_ghost(cache, v_new, 5);
+    std::printf(
+        "%-22s concurrent overwrite recall=%zu/%d (stale-publish misses=%zu; "
+        "not guaranteed by dedup)\n",
+        "t02-overwrite-obs",
+        recall_hits,
+        kRounds,
+        recall_misses);
   }
 
   std::printf("=== all consistency tests passed ===\n");

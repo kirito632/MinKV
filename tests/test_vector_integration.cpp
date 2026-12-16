@@ -1,12 +1,39 @@
+#include <algorithm>
+#include <cassert>
+#include <cmath>
 #include <iomanip>
 #include <iostream>
+#include <random>
 #include <vector>
 
 #include "core/sharded_cache.h"
 
 using namespace minkv::db;
 
+// Check both complete SIMD lanes and the scalar tail with a reproducible input.
+static void test_simd_against_scalar() {
+  std::mt19937 rng(42);
+  std::uniform_real_distribution<float> sample(-1.0f, 1.0f);
+  for (size_t dim : {1, 7, 8, 9, 128, 256, 512, 768, 1536, 1539}) {
+    std::vector<float> a(dim), b(dim);
+    double dot = 0, aa = 0, bb = 0;
+    for (size_t i = 0; i < dim; ++i) {
+      a[i] = sample(rng);
+      b[i] = sample(rng);
+      dot += double(a[i]) * b[i];
+      aa += double(a[i]) * a[i];
+      bb += double(b[i]) * b[i];
+    }
+    const float ref = VectorOps::L2DistanceSquare_Ref(a.data(), b.data(), dim);
+    const float l2 = VectorOps::L2DistanceSquare_AVX2(a.data(), b.data(), dim);
+    const float cosine = VectorOps::CosineSimilarity_AVX2(a.data(), b.data(), dim);
+    assert(std::abs(l2 - ref) <= 1e-4f * std::max(1.0f, ref));
+    assert(std::abs(cosine - dot / std::sqrt(aa * bb)) <= 1e-4);
+  }
+}
+
 int main() {
+  test_simd_against_scalar();
   std::cout << "=== MinKV Vector Integration Test ===" << std::endl;
 
   // 1. 创建一个支持 String 和 Vector 的缓存
@@ -41,6 +68,7 @@ int main() {
     std::cout << "✓ 向量数据完全匹配" << std::endl;
   } else {
     std::cout << "✗ 向量数据不匹配！" << std::endl;
+    return 1;
   }
 
   std::cout << "\n[Test 3] 字符串和向量混合存储" << std::endl;

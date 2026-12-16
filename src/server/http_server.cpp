@@ -4,6 +4,8 @@
 #include <iostream>
 #include <sstream>
 
+#include "../base/async_logger.h"
+
 namespace minkv {
 namespace server {
 
@@ -57,33 +59,19 @@ void HttpServer::setup_routes() {
                   });
 
   // 健康检查
-  server_->Get("/health", [](const httplib::Request &, httplib::Response &res) {
-    json response = {{"status", "ok"}, {"service", "MinKV Vector Database"}};
-    res.set_content(response.dump(), "application/json");
+  server_->Get("/health", [](const httplib::Request &req, httplib::Response &res) {
+    handle_health_request(req, res, kHttpServerServiceName);
   });
 
-  // 图接口（仅在传入 graph_store_ 时注册）
-  if (graph_store_) {
-    server_->Post("/graph/add_node",
-                  [this](const httplib::Request &req, httplib::Response &res) {
-                    handle_graph_add_node(req, res);
-                  });
-    server_->Post("/graph/add_edge",
-                  [this](const httplib::Request &req, httplib::Response &res) {
-                    handle_graph_add_edge(req, res);
-                  });
-    server_->Post("/graph/rag_query",
-                  [this](const httplib::Request &req, httplib::Response &res) {
-                    handle_graph_rag_query(req, res);
-                  });
-  }
+  // 图接口（仅在传入 graph_store_ 时注册，与 graph_http_server 共享处理逻辑）
+  register_graph_routes(*server_, graph_store_);
 }
 
 // ---- 服务器生命周期管理 ----
 
 bool HttpServer::start() {
   if (running_.load()) {
-    std::cerr << "[HttpServer] 服务器已在运行中" << std::endl;
+    LOG_WARN << "[HttpServer] 服务器已在运行中";
     return false;
   }
   std::cout << "[HttpServer] 启动服务器：" << host_ << ":" << port_ << std::endl;
@@ -95,7 +83,7 @@ bool HttpServer::start() {
 
 bool HttpServer::start_async() {
   if (running_.load()) {
-    std::cerr << "[HttpServer] 服务器已在运行中" << std::endl;
+    LOG_WARN << "[HttpServer] 服务器已在运行中";
     return false;
   }
   running_.store(true);
@@ -140,6 +128,8 @@ void HttpServer::handle_kv_set(const httplib::Request &req, httplib::Response &r
     send_success(res, {{"success", true}, {"key", key}});
   } catch (const json::exception &e) {
     send_error(res, 400, std::string("JSON 解析错误：") + e.what());
+  } catch (const std::invalid_argument &e) {
+    send_error(res, 400, std::string("参数错误：") + e.what());
   } catch (const std::exception &e) {
     send_error(res, 500, std::string("内部错误：") + e.what());
   }
@@ -202,6 +192,17 @@ void HttpServer::handle_vector_put(const httplib::Request &req, httplib::Respons
       return;
     }
 
+    // 可选兼容字段 metadata：允许字符串、对象或 null，但裸向量存储不持久化它。
+    bool metadata_supplied = false;
+    if (request_body.contains("metadata") && !request_body["metadata"].is_null()) {
+      const auto &meta = request_body["metadata"];
+      if (!meta.is_string() && !meta.is_object()) {
+        send_error(res, 400, "metadata 必须为 JSON 字符串、对象或 null");
+        return;
+      }
+      metadata_supplied = true;
+    }
+
     // 可选字段：TTL，0 表示永不过期
     int64_t ttl_ms = 0;
     if (request_body.contains("ttl_ms")) {
@@ -211,13 +212,18 @@ void HttpServer::handle_vector_put(const httplib::Request &req, httplib::Respons
     // 调用 MinKV 向量存储接口
     kv_->vectorPut(key, embedding, ttl_ms);
 
-    send_success(res,
-                 {{"success", true},
-                  {"message", "向量写入成功"},
-                  {"key", key},
-                  {"dimension", embedding.size()}});
+    json response = {{"success", true},
+                     {"message", "向量写入成功"},
+                     {"key", key},
+                     {"dimension", embedding.size()}};
+    if (metadata_supplied) {
+      response["metadata_persisted"] = false;
+    }
+    send_success(res, response);
   } catch (const json::exception &e) {
     send_error(res, 400, std::string("JSON 解析错误：") + e.what());
+  } catch (const std::invalid_argument &e) {
+    send_error(res, 400, std::string("参数错误：") + e.what());
   } catch (const std::exception &e) {
     send_error(res, 500, std::string("内部错误：") + e.what());
   }
@@ -347,113 +353,40 @@ DistanceMetric HttpServer::parse_metric(const std::string &metric_str) {
 void HttpServer::send_error(httplib::Response &res,
                             int status_code,
                             const std::string &message) {
-  // 统一错误格式：{"success": false, "error": "<message>"}
-  json response = {{"success", false}, {"error", message}};
-  res.status = status_code;
-  res.set_content(response.dump(), "application/json");
+  send_json_error(res, status_code, message);
 }
 
 void HttpServer::send_success(httplib::Response &res, const json &data) {
-  // 统一成功格式：HTTP 200，Content-Type: application/json
-  res.status = 200;
-  res.set_content(data.dump(), "application/json");
+  send_json_success(res, data);
 }
 
-// ---- 图接口处理器 ----
+// ---- 图接口处理器（委托给共享的 graph_http_handlers） ----
 
 void HttpServer::handle_graph_add_node(const httplib::Request &req,
                                        httplib::Response &res) {
-  try {
-    json body = json::parse(req.body);
-    if (!body.contains("node_id")) {
-      send_error(res, 400, "缺少必填字段：node_id");
-      return;
-    }
-
-    graph::Node node;
-    node.node_id = body["node_id"];
-    node.properties_json = body.value("properties_json", "{}"); // 节点属性，默认空对象
-    graph_store_->AddNode(node);
-
-    // 可选：写入 embedding，使该节点可被 GraphRAG 的向量检索阶段命中
-    if (body.contains("embedding")) {
-      std::vector<float> emb = body["embedding"];
-      graph_store_->SetNodeEmbedding(node.node_id, emb);
-    }
-
-    send_success(res, {{"success", true}, {"node_id", node.node_id}});
-  } catch (const json::exception &e) {
-    send_error(res, 400, std::string("JSON 解析错误：") + e.what());
-  } catch (const std::exception &e) {
-    send_error(res, 500, std::string("内部错误：") + e.what());
+  if (!graph_store_) {
+    send_error(res, 404, "graph store is not configured");
+    return;
   }
+  handle_graph_add_node_request(*graph_store_, req, res);
 }
 
 void HttpServer::handle_graph_add_edge(const httplib::Request &req,
                                        httplib::Response &res) {
-  try {
-    json body = json::parse(req.body);
-    if (!body.contains("src_id") || !body.contains("dst_id") || !body.contains("label")) {
-      send_error(res, 400, "缺少必填字段：src_id, dst_id, label");
-      return;
-    }
-
-    graph::Edge edge;
-    edge.src_id = body["src_id"];
-    edge.dst_id = body["dst_id"];
-    edge.label = body["label"];
-    edge.weight = body.value("weight", 1.0f);
-    edge.properties_json = body.value("properties_json", "{}");
-    graph_store_->AddEdge(edge);
-
-    send_success(res,
-                 {{"success", true},
-                  {"src_id", edge.src_id},
-                  {"dst_id", edge.dst_id},
-                  {"label", edge.label}});
-  } catch (const json::exception &e) {
-    send_error(res, 400, std::string("JSON 解析错误：") + e.what());
-  } catch (const std::exception &e) {
-    send_error(res, 500, std::string("内部错误：") + e.what());
+  if (!graph_store_) {
+    send_error(res, 404, "graph store is not configured");
+    return;
   }
+  handle_graph_add_edge_request(*graph_store_, req, res);
 }
 
 void HttpServer::handle_graph_rag_query(const httplib::Request &req,
                                         httplib::Response &res) {
-  try {
-    json body = json::parse(req.body);
-    if (!body.contains("query_embedding")) {
-      send_error(res, 400, "缺少必填字段：query_embedding");
-      return;
-    }
-
-    std::vector<float> query_emb = body["query_embedding"];
-    int vector_top_k = body.value("vector_top_k", 3);
-    int hop_depth = body.value("hop_depth", 2);
-
-    // 两阶段 GraphRAG：
-    // 第一阶段：向量检索，找到语义最近的 vector_top_k 个入口节点
-    // 第二阶段：从入口节点出发做 hop_depth 跳 BFS，收集所有可达节点
-    auto nodes = graph_store_->GraphRAGQuery(query_emb, vector_top_k, hop_depth);
-
-    // 将节点列表序列化为 JSON 数组
-    json nodes_json = json::array();
-    for (const auto &n : nodes) {
-      nodes_json.push_back(
-          {{"node_id", n.node_id}, {"properties_json", n.properties_json}});
-    }
-
-    send_success(res,
-                 {{"success", true},
-                  {"node_count", nodes.size()},
-                  {"vector_top_k", vector_top_k},
-                  {"hop_depth", hop_depth},
-                  {"nodes", nodes_json}});
-  } catch (const json::exception &e) {
-    send_error(res, 400, std::string("JSON 解析错误：") + e.what());
-  } catch (const std::exception &e) {
-    send_error(res, 500, std::string("内部错误：") + e.what());
+  if (!graph_store_) {
+    send_error(res, 404, "graph store is not configured");
+    return;
   }
+  handle_graph_rag_query_request(*graph_store_, req, res);
 }
 
 } // namespace server

@@ -21,12 +21,7 @@ ExpirationManager::ExpirationManager(ExpirationCallback callback,
       // stats_mutex_ is default-constructed (no initialization needed)
       total_checks_(0),
       total_expired_(0),
-      total_skipped_(0),
-      // expired_ratios_ is default-constructed (empty vector)
-      rng_(std::random_device {}()),
-      shard_dist_(0, shard_count - 1)
-// cron_thread_ is NOT initialized here - will be started in constructor body
-{
+      total_skipped_(0) {
   // 在线程启动前验证所有参数，确保强异常安全保证
   if (!callback_) {
     throw std::invalid_argument("ExpirationManager: callback cannot be null");
@@ -113,14 +108,15 @@ void ExpirationManager::cronThreadFunc() {
       }
     }
 
-    // 更新统计信息
+    const auto check_time = std::chrono::steady_clock::now() - start_time;
     {
       std::lock_guard<std::mutex> lock(stats_mutex_);
       total_checks_++;
+      total_check_time_ += check_time;
       total_expired_ += total_expired_this_round;
       total_skipped_ += total_skipped_this_round;
 
-      // 记录过期比例，用于动态调整检查频率
+      // 记录有过期键的轮次，供 getStats() 汇总
       if (total_expired_this_round > 0) {
         double expired_ratio =
             static_cast<double>(total_expired_this_round) / (shard_count_ * sample_size_);
@@ -202,9 +198,10 @@ ExpirationManager::Stats ExpirationManager::getStats() const {
     stats.avg_expired_ratio = 0.0;
   }
 
-  // 简化的平均检查时间计算
-  // 实际项目中可以维护更详细的时间统计
-  stats.avg_check_time = check_interval_;
+  stats.avg_check_time = total_checks_ == 0
+                           ? std::chrono::milliseconds::zero()
+                           : std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 total_check_time_ / total_checks_);
 
   return stats;
 }

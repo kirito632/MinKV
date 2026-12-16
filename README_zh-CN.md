@@ -21,9 +21,17 @@
 
 ---
 
-## 🛠 快速开始
+## 🛠 快速开始与构建
 
-只需包含头文件即可集成：
+使用 CMake 构建（C++17，开启 AVX2/FMA；公共实现单次编译为静态库 `minkv_core`，可选 HTTP 层封装为 `minkv_http`）：
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build --target test_vector_integration -j2
+./build/bin/test_vector_integration
+```
+
+在目标中链接 `minkv_core` 并包含 `core/sharded_cache.h`（或 `core/minkv.h`）：
 
 ```cpp
 #include "core/sharded_cache.h"
@@ -34,7 +42,7 @@ int main() {
     // 每个分片最多保存 1000 个条目，共 16 个分片
     minkv::db::ShardedCache<std::string, std::string> cache(1000, 16);
 
-    // 写入数据（TTL 单位：毫秒）
+    // 写入数据（TTL 单位：毫秒；0 表示永不过期，负数或溢出抛 std::invalid_argument）
     cache.put("user:1001", "Robinson", 5000); // 5秒后过期
 
     // 读取数据
@@ -99,8 +107,8 @@ MinKV 在 `ShardedCache<string, string>` 之上提供 Graph-on-KV 层，节点�
 using namespace minkv::graph;
 using GraphKVStore = minkv::db::ShardedCache<std::string, std::string>;
 
-auto kv = std::make_shared<GraphKVStore>(65536, 16);
-GraphStore gs(kv);
+auto kv = GraphStore::CreateReliableKVStore(65536, 16); // kNoEviction，避免图元数据被隐式淘汰
+GraphStore gs(kv); // 同一 KV 上共享 GraphContext::forStore(kv)
 
 gs.AddNode({"Elon_Musk", R"({"role":"CEO"})"});
 gs.AddNode({"SpaceX",    R"({"type":"company"})"});
@@ -109,13 +117,37 @@ gs.AddNode({"Starship",  R"({"type":"rocket"})"});
 gs.AddEdge({"Elon_Musk", "SpaceX",  "founded"});
 gs.AddEdge({"SpaceX",    "Starship", "product"});
 
+// 可选：由 GraphStore 独立管理的余弦 HNSW 索引加速
+// gs.EnableVectorIndex(dim);
 auto results = gs.GraphRAGQuery(query_vec, /*top_k=*/3, /*hop_depth=*/2);
 ```
 
 GraphRAG 返回时先列出向量检索入口（按相似度降序），再列出扩展节点（按最短 hop
 距离、节点 ID 排序）；不会截断扩展结果。
 
-关键实现包括二进制邻接表、线程池并发 BFS，以及崩溃后可通过 `RebuildAdjacencyList()` 重建邻接关系。GraphRAG 对照实验和运行方式见 [`docs/tests/graph_function_test.md`](docs/tests/graph_function_test.md)。
+关键实现包括二进制邻接表、共享 `GraphContext` 读写锁、`kNoEviction` 可靠图模式与节点/边配额（`SetQuota`）、线程池并发 BFS，以及崩溃后可通过 `RebuildAdjacencyList()` 重建邻接关系。GraphRAG 对照实验和运行方式见 [`docs/tests/graph_function_test.md`](docs/tests/graph_function_test.md)。
+
+---
+
+## 🔒 持久化、HTTP 与日志契约
+
+- **TTL 与持久化生命周期**：
+  - `ttl_ms == 0` 表示永不过期；负数或溢出在 C++ 层抛 `std::invalid_argument`，HTTP 层返回 `400`。内存采用 `steady_clock` 原生精度（`now >= deadline`），磁盘保存 Unix 毫秒期限（兼容 WAL/快照 v1 与 v2 读取），过期覆盖不会在恢复时复活旧值。
+  - `MinKV::enablePersistence`、`disablePersistence`、`recoverFromDisk` 与 `createSnapshot` 均通过异常传播错误（非空切换目录、未恢复历史目录前写入等抛 `std::logic_error`；磁盘/恢复失败抛 `std::runtime_error`）。析构不抛异常，需确认关闭刷盘结果时请显式调用 `disablePersistence()`。
+  - **已知边界**：仅自动修复最新活动 WAL 文件末尾可确认的截断残片；封闭文件残缺、中段损坏、校验和错误和 I/O 错误会中止恢复并保留原始文件。淘汰写（`DELETE` + `PUT`）与多键图更新不提供跨键断电原子性。
+- **HTTP 服务入口**（`minkv_http`）：
+  - `HttpServer`（默认端口 `8080`：`/kv/*`、`/vector/*`、可选 `/graph/*`、`/health`）与 `graph_http_server`（默认端口 `8081`：`/graph/*`、`/health`）复用同一套图请求处理实现（`src/server/graph_http_handlers.{h,cpp}`），均支持单向量（`query_embedding`）和批量（`query_embeddings`）`/graph/rag_query` 以及一致的 HTTP `400` 校验。
+  - 保留差异：默认端口（`8080` vs `8081`）、暴露路由范围，以及 `/health` 的 `"service"` 字段（`"MinKV Vector Database"` vs `"MinKV Graph HTTP Server"`）。
+  - `POST /vector/put` 为兼容 MCP 客户端接受可选 `metadata`（字符串/对象/null），但裸向量存储不持久化该字段（返回 `"metadata_persisted": false`）；结构化属性请使用 `/graph/add_node` 的 `properties_json` 或独立 KV 键。
+- **统一日志**：
+  - 异步文件日志默认关闭，需显式调用 `minkv::base::AsyncLogger::enableFileLogging(basename)` 启用（未启用时占用 0 字节缓冲、不创建 `minkv.log`；核心 `WARN`/`ERROR`/`FATAL` 经统一格式输出到 `stderr` 或自定义 sink；`disableFileLogging()`/`stop()` 保证刷盘并释放缓冲区）。
+
+### 核心收敛中的 C++ 破坏性接口变更
+
+- 持久化写入使用 `MinKV::enablePersistence` 或 `ShardedCache::enable_persistence`。组提交统一负责追加、刷盘与轮转。独立 WAL 写接口、后台同步控制、缓冲区大小查询和 `clear_all` 没有直接替代入口。
+- 离线检查使用 `WriteAheadLog(dir).list_wal_files()` 与 `scanFile(path)`，使用记录前先检查扫描状态。枚举失败会抛异常。`read_file` 已弃用，宽松聚合读取接口 `read_all`、`read_after_snapshot` 和 `ShardedCache::read_wal_after_lsn` 已移除。
+- 首次变更前通过 `MinKV::recoverFromDisk()` 或 `SimpleCheckpointManager::recover_from_disk()` 恢复，未变更时可重复调用。缓存的严格 WAL 读取、恢复守卫与状态发布仅供内部使用，不能直接重置 LSN。`WriteAheadLog::read_after_snapshot_strict` 可能截断残片，仅限独占文件时使用。
+- C++ 健康检查占位接口和淘汰降级计数没有等价替代，HTTP `/health` 仍提供存活检查。请移除对 `peak_qps`、`rotated_wal_path`、`CommitRequest::timestamp`、`avgLatency`、`enable_compression`、`write_buffer_size`、`compression_ratio` 和 `GCM_LATENCY_TRACE` 的引用。过期统计 `avg_check_time` 现为每轮实际检查耗时的平均毫秒数，不含等待时间。
 
 ---
 
@@ -150,9 +182,8 @@ MinKV/
 │   ├── persistence/    # WAL、Checkpoint、Recovery
 │   ├── vector/         # SIMD 加速向量运算
 │   ├── graph/          # Graph-on-KV 层（GraphStore、序列化、类型定义）
-│   ├── base/           # 线程池、日志、工具类
-│   └── tests/          # 基准测试与单元测试
-├── tests/
+│   └── base/           # 线程池、日志、工具类
+├── tests/              # 单元测试、集成测试与基准测试
 │   └── graph/          # 图单元测试、PBT、GraphRAG 准确性测试
 ├── mcp_server_go/      # Go MCP Server（Cursor/Claude 接入）
 ├── docs/
