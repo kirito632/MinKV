@@ -68,11 +68,11 @@ public:
    * 封装单个提交请求或 WAL 轮转标记的所有信息，包括数据、回调和队列序号
    */
   struct CommitRequest {
-    std::string data;                                ///< 要提交的数据
-    CommitCallback callback;                         ///< 完成回调函数
-    QueueSequence sequence;                          ///< 单调递增的队列序号
-    bool isRotation {false};                         ///< 是否为 WAL 轮转标记
-    std::string nextPath;                            ///< 轮转目标文件路径
+    std::string data;                                    ///< 要提交的数据
+    CommitCallback callback;                             ///< 完成回调函数
+    QueueSequence sequence;                              ///< 单调递增的队列序号
+    bool isRotation {false};                             ///< 是否为 WAL 轮转标记
+    std::string nextPath;                                ///< 轮转目标文件路径
     std::shared_ptr<std::promise<void>> rotationPromise; ///< 轮转完成通知
 
     CommitRequest(std::string d, CommitCallback cb, QueueSequence seq)
@@ -103,7 +103,7 @@ public:
    * 立即执行 I/O。syncInterval 不是 Redis-style everysec fsync 策略，而是 GCM
    * 的批处理等待参数。实际 fsync 发生在每个成功处理的 batch 内。
    */
-  explicit GroupCommitManager(const std::string &filename,
+  explicit GroupCommitManager(const std::string& filename,
                               size_t batchSize = 4096, ///< 4KB批量大小，平衡内存和I/O效率
                               std::chrono::milliseconds syncInterval =
                                   std::chrono::milliseconds(10)); ///< 10ms最大延迟
@@ -116,8 +116,8 @@ public:
   ~GroupCommitManager();
 
   // 禁止拷贝和赋值，确保资源管理的唯一性
-  GroupCommitManager(const GroupCommitManager &) = delete;
-  GroupCommitManager &operator=(const GroupCommitManager &) = delete;
+  GroupCommitManager(const GroupCommitManager&) = delete;
+  GroupCommitManager& operator=(const GroupCommitManager&) = delete;
 
   /**
    * @brief 异步提交数据
@@ -138,7 +138,7 @@ public:
    * 内部使用 promise/future 机制实现同步等待
    * 适用于需要确认提交结果的场景
    */
-  bool commitSync(const std::string &data);
+  bool commitSync(const std::string& data);
 
   /**
    * @brief 强制刷新所有已接受的数据（包括在途批次）
@@ -217,7 +217,8 @@ public:
 
 private:
   void syncThreadFunc();
-  bool writeBatch(const std::vector<CommitRequest>& batch, size_t batchBytes,
+  bool writeBatch(const std::vector<CommitRequest>& batch,
+                  size_t batchBytes,
                   std::string& error_out);
   bool executeRotation(const std::string& next_path, std::string& error_out);
   static void fsyncParentDirectory(const std::string& filepath);
@@ -225,8 +226,8 @@ private:
   bool isOnWriterThreadLocked() const;
   static void invokeCallbackSafely(const CommitCallback& callback, bool success);
 
-  std::unique_ptr<AppendFile> file_;             ///< 文件写入器，仅由后台写线程访问
-  const size_t batchSize_;                       ///< 批量大小阈值
+  std::unique_ptr<AppendFile> file_; ///< 文件写入器，仅由后台写线程访问
+  const size_t batchSize_;           ///< 批量大小阈值
   const std::chrono::milliseconds syncInterval_; ///< 后台批处理等待间隔
 
   std::thread syncThread_;    ///< 后台同步线程
@@ -239,17 +240,17 @@ private:
   std::condition_variable readyCond_;   ///< 通知 start() 工作线程已就绪
   std::queue<CommitRequest> pendingRequests_;
 
-  bool accepting_;                  ///< 是否接受新写入
-  bool stopping_;                   ///< 是否请求停止
-  bool workerRunning_;              ///< 工作线程是否活跃
-  bool workerReady_;                ///< 工作线程是否已进入主循环
-  std::thread::id workerThreadId_;  ///< 当前后台写线程 ID（仅在 mutex_ 下读写）
-  bool failed_;                     ///< 是否发生过不可恢复的写入/同步失败
-  std::string lastError_;           ///< 首次失败的错误描述
+  bool accepting_;                 ///< 是否接受新写入
+  bool stopping_;                  ///< 是否请求停止
+  bool workerRunning_;             ///< 工作线程是否活跃
+  bool workerReady_;               ///< 工作线程是否已进入主循环
+  std::thread::id workerThreadId_; ///< 当前后台写线程 ID（仅在 mutex_ 下读写）
+  bool failed_;                    ///< 是否发生过不可恢复的写入/同步失败
+  std::string lastError_;          ///< 首次失败的错误描述
 
-  QueueSequence enqueuedSeq_;         ///< 最近一次已接受请求的队列序号
-  QueueSequence durableSeq_;          ///< 连续已同步且回调完成的最高队列序号
-  QueueSequence completedSeq_;        ///< 连续已结束（成功或失败且回调完成）的最高序号
+  QueueSequence enqueuedSeq_; ///< 最近一次已接受请求的队列序号
+  QueueSequence durableSeq_;  ///< 连续已同步且回调完成的最高队列序号
+  QueueSequence completedSeq_; ///< 连续已结束（成功或失败且回调完成）的最高序号
   QueueSequence requestedDurableSeq_; ///< 同步等待者要求立即刷盘的最高序号
 
   // 当前批次状态信息（mutex_ 保护）

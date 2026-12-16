@@ -339,10 +339,7 @@ public:
    * recomputed against live cached bytes outside the index lock.
    */
   std::optional<std::vector<std::pair<K, float>>> search_named_ann_index(
-      const std::string &name,
-      const std::vector<float> &query,
-      size_t k,
-      size_t ef = 0);
+      const std::string &name, const std::vector<float> &query, size_t k, size_t ef = 0);
 
   /// Statistics of the L2 index and, when present, the cosine index.
   std::vector<vector::AnnStats> ann_stats() const;
@@ -473,11 +470,7 @@ public:
 private:
   friend class SimpleCheckpointManager<K, V>;
 
-  enum class RecoveryAdmissionStatus {
-    kProceed,
-    kNoOp,
-    kRejected
-  };
+  enum class RecoveryAdmissionStatus { kProceed, kNoOp, kRejected };
 
   // Only begin_recovery can arm this guard. A failed recovery leaves the
   // original recovery_required_ untouched and releases the session on exit.
@@ -676,7 +669,9 @@ private:
     // 替代 5000 字节的 std::mt19937，仅占 8 字节，用于后台过期小样本洗牌。
     struct FastUrbg {
       using result_type = uint64_t;
+
       static constexpr result_type min() noexcept { return 0; }
+
       static constexpr result_type max() noexcept { return UINT64_MAX; }
 
       explicit FastUrbg(uint64_t seed) noexcept
@@ -736,10 +731,7 @@ private:
   bool enable_ann_slot(const std::string &name, const AnnConfig &config);
   void disable_ann_slot(const std::string &name);
   std::optional<std::vector<std::pair<K, float>>> search_ann_slot(
-      const std::string &name,
-      const std::vector<float> &query,
-      size_t k,
-      size_t ef);
+      const std::string &name, const std::vector<float> &query, size_t k, size_t ef);
   /// Bumped by every mutation. enable_ann_index snapshots this around the
   /// rebuild: if it moved, writes landed in the window the build cannot see,
   /// and publishing would leave a silently incomplete index.
@@ -837,9 +829,7 @@ ShardedCache<K, V>::ShardedCache(size_t capacity_per_shard,
     // so a single hook keeps the vector index free of ghost keys.
     // 容量淘汰的 DELETE 记录已在 write_with_prepare 中与 PUT 拼成单次提交，
     // 这里不再重复写 WAL。
-    shard->set_on_erase([this](const K &key, EraseReason) {
-      this->ann_on_erase(key);
-    });
+    shard->set_on_erase([this](const K &key, EraseReason) { this->ann_on_erase(key); });
     shards_.push_back(std::move(shard));
   }
 }
@@ -874,13 +864,12 @@ std::optional<V> ShardedCache<K, V>::get(const K &key) {
 
 template <typename K, typename V>
 template <typename MakeValue>
-std::optional<V> ShardedCache<K, V>::write_with_prepare(
-    const K &key,
-    MakeValue &&make_value,
-    bool preserve_existing_ttl,
-    int64_t explicit_ttl_ms,
-    const char *wal_error_prefix,
-    bool is_typed_vector) {
+std::optional<V> ShardedCache<K, V>::write_with_prepare(const K &key,
+                                                        MakeValue &&make_value,
+                                                        bool preserve_existing_ttl,
+                                                        int64_t explicit_ttl_ms,
+                                                        const char *wal_error_prefix,
+                                                        bool is_typed_vector) {
   if (!preserve_existing_ttl) {
     ttl::validate_ttl_ms(explicit_ttl_ms);
   }
@@ -928,8 +917,7 @@ std::optional<V> ShardedCache<K, V>::write_with_prepare(
             : explicit_expiry;
 
     // 3. 预备节点、哈希表节点与容量：分配/拷贝失败时自动回滚。
-    auto prepared =
-        shards_[shard_idx]->prepare_write_locked(key, new_val, expiry, probe);
+    auto prepared = shards_[shard_idx]->prepare_write_locked(key, new_val, expiry, probe);
     if (prepared.no_op) {
       committed_value.emplace(std::move(new_val));
       return;
@@ -999,9 +987,7 @@ std::optional<V> ShardedCache<K, V>::write_with_prepare(
 }
 
 template <typename K, typename V>
-void ShardedCache<K, V>::put(const K &key,
-                                               const V &value,
-                                               int64_t ttl_ms) {
+void ShardedCache<K, V>::put(const K &key, const V &value, int64_t ttl_ms) {
   (void)write_with_prepare(
       key,
       [&value](const typename EnhancedLruShard::WriteProbe &) -> V { return value; },
@@ -1189,7 +1175,7 @@ void ShardedCache<K, V>::resetStats() {
 
 template <typename K, typename V>
 void ShardedCache<K, V>::enable_persistence(const std::string &data_dir,
-                                                              int64_t fsync_interval_ms) {
+                                            int64_t fsync_interval_ms) {
   if (data_dir.empty()) {
     throw std::invalid_argument("[Persistence] data_dir must not be empty");
   }
@@ -1201,7 +1187,8 @@ void ShardedCache<K, V>::enable_persistence(const std::string &data_dir,
 
   if (recovering_.load(std::memory_order_acquire)) {
     throw std::logic_error(
-        "[Persistence] Cannot enable or switch persistence while recovery is in progress");
+        "[Persistence] Cannot enable or switch persistence while recovery is in "
+        "progress");
   }
 
   const std::string norm_dir = normalize_persistence_dir(data_dir);
@@ -1240,8 +1227,8 @@ void ShardedCache<K, V>::enable_persistence(const std::string &data_dir,
       // 截断至零字节后重开：在放行业务前先完成活动 WAL 同步确认。
       std::string sync_err;
       if (!new_wal->repair_active_tail(&sync_err)) {
-        throw std::runtime_error(
-            sync_err.empty() ? "failed to sync existing empty WAL" : sync_err);
+        throw std::runtime_error(sync_err.empty() ? "failed to sync existing empty WAL"
+                                                  : sync_err);
       }
     }
     new_gcm = std::make_shared<base::GroupCommitManager>(
@@ -1361,8 +1348,7 @@ std::map<K, V> ShardedCache<K, V>::export_all_data() const {
 }
 
 template <typename K, typename V>
-typename ShardedCache<K, V>::CheckpointCut
-ShardedCache<K, V>::capture_checkpoint_cut() {
+typename ShardedCache<K, V>::CheckpointCut ShardedCache<K, V>::capture_checkpoint_cut() {
   CheckpointCut cut;
 
   std::shared_ptr<base::GroupCommitManager> gcm_ref;
@@ -1389,7 +1375,8 @@ ShardedCache<K, V>::capture_checkpoint_cut() {
       prev_wal_path = wal_->current_wal_path();
       next_wal_path = wal_->nextWalPath();
       gcm_ref = gcm_;
-      if (fail_next_rotation_enqueue_for_test_.exchange(false, std::memory_order_acq_rel)) {
+      if (fail_next_rotation_enqueue_for_test_.exchange(false,
+                                                        std::memory_order_acq_rel)) {
         throw std::runtime_error("[Checkpoint] Injected rotation marker enqueue failure");
       }
       rotation_future = gcm_ref->enqueueRotation(next_wal_path);
@@ -1430,7 +1417,8 @@ ShardedCache<K, V>::capture_checkpoint_cut() {
   }
 
   // ---- 屏障 2：导出结束后捕获队列序号 H ----
-  // H 是队列序号（不可与 LSN 比较），用于确保导出窗口内可能被看见的变更全部落盘后再发布快照。
+  // H 是队列序号（不可与 LSN
+  // 比较），用于确保导出窗口内可能被看见的变更全部落盘后再发布快照。
   base::GroupCommitManager::QueueSequence high_seq = 0;
   if (gcm_ref) {
     std::unique_lock<std::shared_mutex> barrier2(global_consistency_lock_);
@@ -1453,8 +1441,8 @@ ShardedCache<K, V>::capture_checkpoint_cut() {
 }
 
 template <typename K, typename V>
-typename ShardedCache<K, V>::RecoveryAdmissionStatus
-ShardedCache<K, V>::begin_recovery(RecoveryGuard &guard, std::string *error_out) {
+typename ShardedCache<K, V>::RecoveryAdmissionStatus ShardedCache<K, V>::begin_recovery(
+    RecoveryGuard &guard, std::string *error_out) {
   std::lock_guard<std::mutex> persistence_lock(persistence_mutex_);
   std::unique_lock<std::shared_mutex> consistency_lock(global_consistency_lock_);
 
@@ -1536,10 +1524,10 @@ bool ShardedCache<K, V>::publish_recovered_state(
     for (size_t i = 0; i < shard_count; ++i) {
       const size_t cap = shards_[i]->capacity();
       if (per_shard[i].size() > cap) {
-        std::string msg = "[Recovery] Shard " + std::to_string(i) +
-                          " capacity exceeded: required=" +
-                          std::to_string(per_shard[i].size()) +
-                          ", capacity=" + std::to_string(cap);
+        std::string msg =
+            "[Recovery] Shard " + std::to_string(i) +
+            " capacity exceeded: required=" + std::to_string(per_shard[i].size()) +
+            ", capacity=" + std::to_string(cap);
         if (error_out) {
           *error_out = msg;
         }
@@ -1564,6 +1552,7 @@ bool ShardedCache<K, V>::publish_recovered_state(
     AnnConfig config;
     std::unique_ptr<vector::VectorAnnIndex> index;
   };
+
   std::vector<RebuiltAnnSlot> rebuilt_ann_slots;
   bool had_ann_slots = false;
   if constexpr (std::is_same_v<K, std::string> && std::is_same_v<V, std::string>) {
@@ -1646,8 +1635,9 @@ bool ShardedCache<K, V>::publish_recovered_state(
         if (rebuilt.name.empty()) {
           primary_active = true;
         }
-        ann_slots_.push_back(
-            {std::move(rebuilt.name), std::move(rebuilt.config), std::move(rebuilt.index)});
+        ann_slots_.push_back({std::move(rebuilt.name),
+                              std::move(rebuilt.config),
+                              std::move(rebuilt.index)});
       }
       ann_enabled_.store(primary_active, std::memory_order_release);
       ann_any_enabled_.store(!ann_slots_.empty(), std::memory_order_release);
@@ -1701,8 +1691,7 @@ std::vector<float> ShardedCache<K, V>::vectorGet(const K &key) {
 }
 
 template <typename K, typename V>
-std::vector<std::pair<K, float>>
-ShardedCache<K, V>::vector_search_exact_scored(
+std::vector<std::pair<K, float>> ShardedCache<K, V>::vector_search_exact_scored(
     const std::vector<float> &query,
     size_t k,
     const std::string &key_prefix,
@@ -1743,7 +1732,8 @@ ShardedCache<K, V>::vector_search_exact_scored(
         const float *vec = reinterpret_cast<const float *>(raw_data.data());
         const float distance =
             (metric == vector::AnnMetric::COSINE)
-                ? (1.0f - VectorOps::CosineSimilarity_AVX2(query.data(), vec, query.size()))
+                ? (1.0f -
+                   VectorOps::CosineSimilarity_AVX2(query.data(), vec, query.size()))
                 : VectorOps::L2DistanceSquare(query.data(), vec, query.size());
         if (heap.size() < k) {
           heap.push({distance, key});
@@ -1767,8 +1757,7 @@ ShardedCache<K, V>::vector_search_exact_scored(
 }
 
 template <typename K, typename V>
-std::vector<K> ShardedCache<K, V>::vectorSearch(
-    const std::vector<float> &query, int k) {
+std::vector<K> ShardedCache<K, V>::vectorSearch(const std::vector<float> &query, int k) {
   std::vector<K> keys;
   if (k <= 0) {
     return keys;
@@ -1780,8 +1769,9 @@ std::vector<K> ShardedCache<K, V>::vectorSearch(
 }
 
 template <typename K, typename V>
-std::vector<K> ShardedCache<K, V>::vectorSearchExact(
-    const std::vector<float> &query, int k, const std::string &key_prefix) {
+std::vector<K> ShardedCache<K, V>::vectorSearchExact(const std::vector<float> &query,
+                                                     int k,
+                                                     const std::string &key_prefix) {
   std::vector<K> keys;
   if (k <= 0) {
     return keys;
@@ -1824,7 +1814,7 @@ std::vector<std::pair<K, float>> ShardedCache<K, V>::vectorSearchScored(
 
 template <typename K, typename V>
 bool ShardedCache<K, V>::enable_ann_slot(const std::string &name,
-                                                           const AnnConfig &config) {
+                                         const AnnConfig &config) {
   if (config.dim == 0) {
     return false;
   }
@@ -1873,17 +1863,19 @@ bool ShardedCache<K, V>::enable_ann_slot(const std::string &name,
     }
 
     if (write_epoch_.load(std::memory_order_acquire) != epoch_before_snapshot) {
-      LOG_WARN << "[ANN] enable_ann_index aborted: the cache was mutated while the index "
-                  "was being built, so the result would be silently incomplete. Enable at "
-                  "startup, or quiesce writes first.";
+      LOG_WARN
+          << "[ANN] enable_ann_index aborted: the cache was mutated while the index "
+             "was being built, so the result would be silently incomplete. Enable at "
+             "startup, or quiesce writes first.";
       return false;
     }
 
     {
       std::unique_lock<std::shared_mutex> lock(ann_mu_);
       if (write_epoch_.load(std::memory_order_acquire) != epoch_before_snapshot) {
-        LOG_WARN << "[ANN] enable_ann_index aborted: a write landed between the build and "
-                    "the publish; refusing to install an incomplete index.";
+        LOG_WARN
+            << "[ANN] enable_ann_index aborted: a write landed between the build and "
+               "the publish; refusing to install an incomplete index.";
         return false;
       }
       if (auto *existing = find_ann_slot_locked(name)) {
@@ -1916,11 +1908,8 @@ void ShardedCache<K, V>::disable_ann_slot(const std::string &name) {
 }
 
 template <typename K, typename V>
-std::optional<std::vector<std::pair<K, float>>>
-ShardedCache<K, V>::search_ann_slot(const std::string &name,
-                                                      const std::vector<float> &query,
-                                                      size_t k,
-                                                      size_t ef) {
+std::optional<std::vector<std::pair<K, float>>> ShardedCache<K, V>::search_ann_slot(
+    const std::string &name, const std::vector<float> &query, size_t k, size_t ef) {
   if constexpr (!std::is_same_v<K, std::string> || !std::is_same_v<V, std::string>) {
     (void)name;
     (void)query;
@@ -1950,7 +1939,8 @@ ShardedCache<K, V>::search_ann_slot(const std::string &name,
     }
 
     // Index lock released; re-read live value from cache and recompute exact distance
-    // so evicted, expired, deleted, or overwritten keys are never returned with stale scores.
+    // so evicted, expired, deleted, or overwritten keys are never returned with stale
+    // scores.
     std::vector<std::pair<K, float>> results;
     results.reserve(approximate.size());
     const size_t expected_bytes = indexed_dim * sizeof(float);
@@ -1993,8 +1983,8 @@ void ShardedCache<K, V>::disable_ann_index() {
 }
 
 template <typename K, typename V>
-bool ShardedCache<K, V>::enable_named_ann_index(
-    const std::string &name, const AnnConfig &config) {
+bool ShardedCache<K, V>::enable_named_ann_index(const std::string &name,
+                                                const AnnConfig &config) {
   if (name.empty()) {
     return false;
   }
@@ -2002,8 +1992,7 @@ bool ShardedCache<K, V>::enable_named_ann_index(
 }
 
 template <typename K, typename V>
-void ShardedCache<K, V>::disable_named_ann_index(
-    const std::string &name) {
+void ShardedCache<K, V>::disable_named_ann_index(const std::string &name) {
   if (name.empty()) {
     return;
   }
@@ -2011,8 +2000,7 @@ void ShardedCache<K, V>::disable_named_ann_index(
 }
 
 template <typename K, typename V>
-bool ShardedCache<K, V>::named_ann_enabled(
-    const std::string &name) const {
+bool ShardedCache<K, V>::named_ann_enabled(const std::string &name) const {
   if (!ann_any_enabled_.load(std::memory_order_acquire)) {
     return false;
   }
@@ -2021,8 +2009,7 @@ bool ShardedCache<K, V>::named_ann_enabled(
 }
 
 template <typename K, typename V>
-std::optional<std::vector<std::pair<K, float>>>
-ShardedCache<K, V>::search_named_ann_index(
+std::optional<std::vector<std::pair<K, float>>> ShardedCache<K, V>::search_named_ann_index(
     const std::string &name, const std::vector<float> &query, size_t k, size_t ef) {
   if (name.empty() || !ann_any_enabled_.load(std::memory_order_acquire)) {
     return std::nullopt;
@@ -2043,9 +2030,7 @@ std::vector<vector::AnnStats> ShardedCache<K, V>::ann_stats() const {
 }
 
 template <typename K, typename V>
-void ShardedCache<K, V>::ann_on_put(const K &key,
-                                                      const V &value,
-                                                      bool typed) {
+void ShardedCache<K, V>::ann_on_put(const K &key, const V &value, bool typed) {
   if (!ann_any_enabled_.load(std::memory_order_acquire)) {
     return;
   }
@@ -2058,6 +2043,7 @@ void ShardedCache<K, V>::ann_on_put(const K &key,
       std::string prefix;
       bool qualifies;
     };
+
     std::vector<SlotSnapshot> snapshots;
     bool any_retire = false;
     bool any_publish = false;
@@ -2084,7 +2070,8 @@ void ShardedCache<K, V>::ann_on_put(const K &key,
             (value.size() == dim_bytes) && (has_prefix ? matches_prefix : typed);
         any_retire = any_retire || !qualifies;
         any_publish = any_publish || qualifies;
-        snapshots.push_back({slot.name, slot.config.dim, slot.config.key_prefix, qualifies});
+        snapshots.push_back(
+            {slot.name, slot.config.dim, slot.config.key_prefix, qualifies});
       }
     }
 
@@ -2191,8 +2178,8 @@ void ShardedCache<K, V>::ann_on_clear() {
 }
 
 template <typename K, typename V>
-void ShardedCache<K, V>::startExpirationService(
-    std::chrono::milliseconds check_interval, size_t sample_size) {
+void ShardedCache<K, V>::startExpirationService(std::chrono::milliseconds check_interval,
+                                                size_t sample_size) {
   if (expiration_manager_) {
     return; // 已启动
   }
@@ -2214,8 +2201,7 @@ void ShardedCache<K, V>::stopExpirationService() {
 }
 
 template <typename K, typename V>
-size_t ShardedCache<K, V>::expirationCallback(size_t shard_id,
-                                                                size_t sample_size) {
+size_t ShardedCache<K, V>::expirationCallback(size_t shard_id, size_t sample_size) {
   if (shard_id >= shards_.size()) {
     return 0;
   }
@@ -2341,23 +2327,20 @@ ShardedCache<K, V>::EnhancedLruShard::get_snapshot_records() const {
 }
 
 template <typename K, typename V>
-std::vector<K> ShardedCache<K, V>::EnhancedLruShard::randomSample(
-    size_t sample_size) {
+std::vector<K> ShardedCache<K, V>::EnhancedLruShard::randomSample(size_t sample_size) {
   // 调用前必须已获取锁
   return cache_->sample_keys(sample_size, rng_);
 }
 
 template <typename K, typename V>
-size_t ShardedCache<K, V>::EnhancedLruShard::expireKeys(
-    const std::vector<K> &keys) {
+size_t ShardedCache<K, V>::EnhancedLruShard::expireKeys(const std::vector<K> &keys) {
   // 调用前必须已获取 EnhancedLruShard 的锁
   // LruCache<K,V,false> 内部使用 NullMutex，锁由外层 mutex_ 统一管理
   return cache_->expire_keys(keys);
 }
 
 template <typename K, typename V>
-size_t
-ShardedCache<K, V>::EnhancedLruShard::cleanupExpiredKeysFullScan() {
+size_t ShardedCache<K, V>::EnhancedLruShard::cleanupExpiredKeysFullScan() {
   std::lock_guard<std::mutex> lock(mutex_);
   return cache_->cleanup_expired_keys();
 }

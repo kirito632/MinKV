@@ -440,11 +440,13 @@ void case_negative_and_overflow_ttl_rejected() {
     };
 
     CHECK(post_kv(R"({"key":"kv_key","value":"bad","ttl_ms":-1})") == 400);
-    CHECK(post_kv(R"({"key":"kv_key","value":"bad","ttl_ms":9223372036854775807})") == 400);
-    CHECK(post_vec(R"({"key":"vec_key","embedding":[9.0,9.0,9.0],"ttl_ms":-1})") == 400);
-    CHECK(post_vec(
-              R"({"key":"vec_key","embedding":[9.0,9.0,9.0],"ttl_ms":9223372036854775807})") ==
+    CHECK(post_kv(R"({"key":"kv_key","value":"bad","ttl_ms":9223372036854775807})") ==
           400);
+    CHECK(post_vec(R"({"key":"vec_key","embedding":[9.0,9.0,9.0],"ttl_ms":-1})") == 400);
+    CHECK(
+        post_vec(
+            R"({"key":"vec_key","embedding":[9.0,9.0,9.0],"ttl_ms":9223372036854775807})") ==
+        400);
 
     // 确认内存原值与向量未变
     const auto kv_after = engine->get("kv_key");
@@ -496,7 +498,8 @@ void case_controlled_clock_precision_and_boundaries() {
     CHECK(k1_live.has_value() && k1_live->expire_at_ms == kBaseWallMs + 102);
     CHECK(kz_live.has_value() && kz_live->expire_at_ms == 0);
 
-    // 验证 WAL 记录中的 expire_at_ms 同样向上取整至 base + 102 ms（复用上述 cut_live 同步点）
+    // 验证 WAL 记录中的 expire_at_ms 同样向上取整至 base + 102 ms（复用上述 cut_live
+    // 同步点）
     auto entries = scan_wal_after_lsn(dir, 0);
     bool checked_wal_expiry = false;
     for (const auto &e : entries) {
@@ -685,6 +688,7 @@ void case_v1_snapshot_still_reads() {
     uint32_t checksum = 0;
     char reserved[32] = {0};
   };
+
   V1SnapshotHeader header;
   uint32_t checksum = 0;
   checksum ^= header.version;

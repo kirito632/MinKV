@@ -93,10 +93,11 @@ void case_callback_throws_never_disables_shard() {
     for (int i = 0; i < 5; ++i) {
       bool caught_exact = false;
       try {
-        cache.update_in_place("A", [i](const std::optional<std::string> &cur) -> std::string {
-          assert(cur.has_value() && *cur == "alpha");
-          throw CustomUserError("boom-" + std::to_string(i));
-        });
+        cache.update_in_place("A",
+                              [i](const std::optional<std::string> &cur) -> std::string {
+                                assert(cur.has_value() && *cur == "alpha");
+                                throw CustomUserError("boom-" + std::to_string(i));
+                              });
       } catch (const CustomUserError &e) {
         caught_exact = (std::string(e.what()) == "boom-" + std::to_string(i));
       }
@@ -147,6 +148,7 @@ struct ThrowingCopyValue {
   static std::atomic<int> fail_on_copy_countdown;
 
   ThrowingCopyValue() = default;
+
   explicit ThrowingCopyValue(std::string s) : payload(std::move(s)) {}
 
   ThrowingCopyValue(const ThrowingCopyValue &other) : payload(other.payload) {
@@ -165,6 +167,7 @@ struct ThrowingCopyValue {
   ThrowingCopyValue(ThrowingCopyValue &&) noexcept = default;
   ThrowingCopyValue &operator=(const ThrowingCopyValue &) = default;
   ThrowingCopyValue &operator=(ThrowingCopyValue &&) noexcept = default;
+
   bool operator==(const ThrowingCopyValue &other) const {
     return payload == other.payload;
   }
@@ -181,6 +184,7 @@ constexpr bool is_serializable_v<ThrowingCopyValue> = true;
 template <>
 struct Serializer<ThrowingCopyValue> {
   static std::string serialize(const ThrowingCopyValue &v) { return v.payload; }
+
   static ThrowingCopyValue deserialize(const std::string &s) {
     return ThrowingCopyValue(s);
   }
@@ -272,10 +276,14 @@ void run_publish_failure_stage(FailStage stage, const char *label) {
     StrManager::SnapshotFileOps ops;
     switch (stage) {
       case FailStage::kWrite:
-        ops.write_all = [](int, const struct iovec *, int) { return false; };
+        ops.write_all = [](int, const struct iovec *, int) {
+          return false;
+        };
         break;
       case FailStage::kFsyncFile:
-        ops.fsync_file = [](int) { return -1; };
+        ops.fsync_file = [](int) {
+          return -1;
+        };
         break;
       case FailStage::kCloseFile:
         ops.close_file = [](int fd) {
@@ -284,10 +292,14 @@ void run_publish_failure_stage(FailStage stage, const char *label) {
         };
         break;
       case FailStage::kRenameFile:
-        ops.rename_file = [](const char *, const char *) { return -1; };
+        ops.rename_file = [](const char *, const char *) {
+          return -1;
+        };
         break;
       case FailStage::kFsyncDir:
-        ops.fsync_dir = [](const std::string &) { return false; };
+        ops.fsync_dir = [](const std::string &) {
+          return false;
+        };
         break;
     }
 

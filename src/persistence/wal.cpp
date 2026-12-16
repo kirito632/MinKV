@@ -86,6 +86,7 @@ WriteAheadLog::WalScanResult WriteAheadLog::scanFile(const std::string &filepath
   ::posix_fadvise(fd, 0, 0, POSIX_FADV_WILLNEED);
 
   struct stat st {};
+
   if (::fstat(fd, &st) != 0 || st.st_size < 0) {
     ::close(fd);
     result.status = ParseStatus::kIoError;
@@ -130,9 +131,9 @@ WriteAheadLog::WalScanResult WriteAheadLog::scanFile(const std::string &filepath
   }
   ::close(fd);
 
-  constexpr size_t kMinV1BodySize =
-      1 + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(int64_t) + sizeof(uint64_t) +
-      sizeof(uint32_t); // 29 bytes
+  constexpr size_t kMinV1BodySize = 1 + sizeof(uint32_t) + sizeof(uint32_t) +
+                                    sizeof(int64_t) + sizeof(uint64_t) +
+                                    sizeof(uint32_t);                 // 29 bytes
   constexpr size_t kMinV2BodySize = kMinV1BodySize + sizeof(int64_t); // 37 bytes
 
   uint64_t offset = 0;
@@ -166,8 +167,8 @@ WriteAheadLog::WalScanResult WriteAheadLog::scanFile(const std::string &filepath
       bool plausible_tail = true;
       if (payload_available >= 1) {
         const uint8_t op = data[payload_offset];
-        if (op != LogEntry::PUT && op != LogEntry::DELETE &&
-            op != LogEntry::SNAPSHOT && op != LogEntry::CLEAR) {
+        if (op != LogEntry::PUT && op != LogEntry::DELETE && op != LogEntry::SNAPSHOT &&
+            op != LogEntry::CLEAR) {
           plausible_tail = false;
         }
       }
@@ -224,24 +225,21 @@ bool WriteAheadLog::sync_active_file_locked(uint64_t valid_bytes,
                                             std::string *error_out) {
   const int sync_fd = ::open(wal_file_.c_str(), O_RDWR);
   if (sync_fd < 0) {
-    const std::string msg =
-        "[WAL] cannot open active file for sync: " + wal_file_ +
-        ", valid_bytes=" + std::to_string(valid_bytes) +
-        ", error=" + std::strerror(errno);
+    const std::string msg = "[WAL] cannot open active file for sync: " + wal_file_ +
+                            ", valid_bytes=" + std::to_string(valid_bytes) +
+                            ", error=" + std::strerror(errno);
     if (error_out) {
       *error_out = msg;
     }
     return false;
   }
 
-  const int fsync_rc = tail_repair_fsync_for_test_
-                           ? tail_repair_fsync_for_test_(sync_fd)
-                           : ::fsync(sync_fd);
+  const int fsync_rc = tail_repair_fsync_for_test_ ? tail_repair_fsync_for_test_(sync_fd)
+                                                   : ::fsync(sync_fd);
   ::close(sync_fd);
   if (fsync_rc != 0) {
-    const std::string msg =
-        "[WAL] fsync active file failed on " + wal_file_ +
-        ", valid_bytes=" + std::to_string(valid_bytes);
+    const std::string msg = "[WAL] fsync active file failed on " + wal_file_ +
+                            ", valid_bytes=" + std::to_string(valid_bytes);
     if (error_out) {
       *error_out = msg;
     }
@@ -271,23 +269,21 @@ bool WriteAheadLog::repair_active_tail_locked(std::string *error_out) {
     if (::ftruncate(repair_fd, static_cast<off_t>(scan.valid_bytes)) != 0) {
       const int saved_errno = errno;
       ::close(repair_fd);
-      const std::string msg =
-          "[WAL] ftruncate failed on " + wal_file_ +
-          ", valid_bytes=" + std::to_string(scan.valid_bytes) +
-          ", error=" + std::strerror(saved_errno);
+      const std::string msg = "[WAL] ftruncate failed on " + wal_file_ +
+                              ", valid_bytes=" + std::to_string(scan.valid_bytes) +
+                              ", error=" + std::strerror(saved_errno);
       if (error_out) {
         *error_out = msg;
       }
       return false;
     }
     const int fsync_rc = tail_repair_fsync_for_test_
-                             ? tail_repair_fsync_for_test_(repair_fd)
-                             : ::fsync(repair_fd);
+                           ? tail_repair_fsync_for_test_(repair_fd)
+                           : ::fsync(repair_fd);
     ::close(repair_fd);
     if (fsync_rc != 0) {
-      const std::string msg =
-          "[WAL] fsync after tail truncate failed on " + wal_file_ +
-          ", valid_bytes=" + std::to_string(scan.valid_bytes);
+      const std::string msg = "[WAL] fsync after tail truncate failed on " + wal_file_ +
+                              ", valid_bytes=" + std::to_string(scan.valid_bytes);
       if (error_out) {
         *error_out = msg;
       }
@@ -299,8 +295,8 @@ bool WriteAheadLog::repair_active_tail_locked(std::string *error_out) {
   const char *kind = (scan.status == ParseStatus::kCorrupt) ? "corrupt" : "io_error";
   const std::string msg =
       "[WAL] active file " + wal_file_ + " cannot be repaired (" + kind +
-      "), valid_bytes=" + std::to_string(scan.valid_bytes) + ", error_offset=" +
-      std::to_string(scan.error_offset.value_or(scan.valid_bytes));
+      "), valid_bytes=" + std::to_string(scan.valid_bytes) +
+      ", error_offset=" + std::to_string(scan.error_offset.value_or(scan.valid_bytes));
   if (error_out) {
     *error_out = msg;
   }
@@ -467,7 +463,8 @@ bool WriteAheadLog::list_wal_files_checked(std::vector<std::string> &files,
   std::filesystem::directory_iterator it(data_dir_, ec);
   if (ec) {
     if (error_out) {
-      *error_out = "[WAL] failed to enumerate data_dir " + data_dir_ + ": " + ec.message();
+      *error_out =
+          "[WAL] failed to enumerate data_dir " + data_dir_ + ": " + ec.message();
     }
     return false;
   }
@@ -534,9 +531,8 @@ void WriteAheadLog::cleanup_logs_up_to(uint64_t snapshot_lsn) {
       } else if (scan.status == ParseStatus::kCorrupt) {
         kind = "corrupt record";
       }
-      LOG_WARN << "[WAL] keeping " << files[i]
-               << ": it could not be parsed completely (" << kind
-               << ", valid_bytes=" << scan.valid_bytes << ").";
+      LOG_WARN << "[WAL] keeping " << files[i] << ": it could not be parsed completely ("
+               << kind << ", valid_bytes=" << scan.valid_bytes << ").";
       continue;
     }
 

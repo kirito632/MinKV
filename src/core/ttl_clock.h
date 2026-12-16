@@ -102,8 +102,7 @@ inline ExpiryInfo make_expiry(int64_t ttl_ms, const ClockSample &sample) {
   const SteadyTimePoint steady_deadline = sample.steady + ttl_steady;
 
   const int64_t wall_ceil_ms = ceil_wall_ms(sample.wall);
-  if (wall_ceil_ms > 0 &&
-      ttl_ms > std::numeric_limits<int64_t>::max() - wall_ceil_ms) {
+  if (wall_ceil_ms > 0 && ttl_ms > std::numeric_limits<int64_t>::max() - wall_ceil_ms) {
     throw std::invalid_argument("TTL overflows wall-clock expiration timestamp");
   }
   const int64_t expire_at_ms = wall_ceil_ms + ttl_ms;
@@ -162,8 +161,8 @@ inline std::optional<ExpiryInfo> recover_expiry(int64_t expire_at_ms,
 class ScopedClockOverride {
 public:
   ScopedClockOverride(SteadyNowFn steady_fn, WallNowFn wall_fn)
-      : prev_steady_(
-            detail::steady_override_slot().exchange(steady_fn, std::memory_order_acq_rel)),
+      : prev_steady_(detail::steady_override_slot().exchange(steady_fn,
+                                                             std::memory_order_acq_rel)),
         prev_wall_(
             detail::wall_override_slot().exchange(wall_fn, std::memory_order_acq_rel)) {}
 

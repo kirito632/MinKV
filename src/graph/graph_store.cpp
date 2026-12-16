@@ -1,10 +1,10 @@
 #include "graph_store.h"
 
-#include <algorithm>  // std::find, std::reverse
-#include <cstring>    // std::memcpy
-#include <future>     // std::future（线程池 submit 返回值）
+#include <algorithm> // std::find, std::reverse
+#include <cstring>   // std::memcpy
+#include <future>    // std::future（线程池 submit 返回值）
 #include <mutex>
-#include <queue>  // std::queue（BFS 用）
+#include <queue> // std::queue（BFS 用）
 #include <stdexcept>
 #include <unordered_set>
 
@@ -26,24 +26,24 @@ struct ContextRegistry {
   std::vector<ContextRegistryEntry> entries;
 };
 
-ContextRegistry& getContextRegistry() {
-  static ContextRegistry* registry = new ContextRegistry();
+ContextRegistry &getContextRegistry() {
+  static ContextRegistry *registry = new ContextRegistry();
   return *registry;
 }
 
-}  // namespace
+} // namespace
 
 GraphContext::GraphContext(std::shared_ptr<GraphKVStore> kv) : kv_(std::move(kv)) {}
 
 std::shared_ptr<GraphContext> GraphContext::forStore(
-    const std::shared_ptr<GraphKVStore>& kv) {
+    const std::shared_ptr<GraphKVStore> &kv) {
   if (!kv) {
     throw std::invalid_argument("GraphContext::forStore: kv must not be null");
   }
 
   std::shared_ptr<GraphContext> result;
   {
-    auto& reg = getContextRegistry();
+    auto &reg = getContextRegistry();
     std::lock_guard<std::mutex> lock(reg.mutex);
 
     auto write_it = reg.entries.begin();
@@ -63,7 +63,7 @@ std::shared_ptr<GraphContext> GraphContext::forStore(
 
     if (!result) {
       result = std::shared_ptr<GraphContext>(new GraphContext(kv));
-      reg.entries.push_back(ContextRegistryEntry{kv, result});
+      reg.entries.push_back(ContextRegistryEntry {kv, result});
     }
   }
 
@@ -93,18 +93,18 @@ void GraphContext::syncCountsFromStoreLocked() {
   std::unordered_map<std::string, std::string> actual_in_raw;
 
   kv_->for_each_shard_matching(
-      [&](const std::string& k, const std::string&) -> bool {
+      [&](const std::string &k, const std::string &) -> bool {
         if (k.size() >= 2 && k[0] == 'n' && k[1] == ':') {
           ++nodes;
-          return false;  // 仅计数，不复制节点值载荷
+          return false; // 仅计数，不复制节点值载荷
         }
         return (k.size() >= 2 && k[0] == 'e' && k[1] == ':') ||
                (k.size() >= 3 && k[0] == 'e' && k[1] == 'c' && k[2] == ':') ||
                (k.size() >= 8 && k.compare(0, 8, "adj:out:") == 0) ||
                (k.size() >= 7 && k.compare(0, 7, "adj:in:") == 0);
       },
-      [&](const std::vector<std::pair<std::string, std::string>>& batch) {
-        for (const auto& [k, v] : batch) {
+      [&](const std::vector<std::pair<std::string, std::string>> &batch) {
+        for (const auto &[k, v] : batch) {
           if (k.size() >= 2 && k[0] == 'e' && k[1] == ':') {
             try {
               Edge e = GraphSerializer::DeserializeEdge(v);
@@ -112,7 +112,7 @@ void GraphContext::syncCountsFromStoreLocked() {
               ++expected_ec[GraphStore::EdgeCountKey(e.src_id, e.dst_id)];
               expected_out[GraphStore::AdjOutKey(e.src_id)].insert(e.dst_id);
               expected_in[GraphStore::AdjInKey(e.dst_id)].insert(e.src_id);
-            } catch (const std::exception&) {
+            } catch (const std::exception &) {
               consistent = false;
             }
           } else if (k.size() >= 3 && k[0] == 'e' && k[1] == 'c' && k[2] == ':') {
@@ -129,7 +129,7 @@ void GraphContext::syncCountsFromStoreLocked() {
   if (actual_ec_raw.size() != expected_ec.size()) {
     consistent = false;
   } else {
-    for (const auto& [ec_key, expected_cnt] : expected_ec) {
+    for (const auto &[ec_key, expected_cnt] : expected_ec) {
       auto it = actual_ec_raw.find(ec_key);
       if (it == actual_ec_raw.end()) {
         consistent = false;
@@ -142,7 +142,7 @@ void GraphContext::syncCountsFromStoreLocked() {
           consistent = false;
           break;
         }
-      } catch (const std::exception&) {
+      } catch (const std::exception &) {
         consistent = false;
         break;
       }
@@ -150,13 +150,13 @@ void GraphContext::syncCountsFromStoreLocked() {
   }
 
   auto check_adj_map =
-      [](const std::unordered_map<std::string, std::string>& actual_raw,
-         const std::unordered_map<std::string, std::unordered_set<std::string>>&
-             expected) -> bool {
+      [](const std::unordered_map<std::string, std::string> &actual_raw,
+         const std::unordered_map<std::string, std::unordered_set<std::string>> &expected)
+      -> bool {
     if (actual_raw.size() != expected.size()) {
       return false;
     }
-    for (const auto& [adj_key, expected_set] : expected) {
+    for (const auto &[adj_key, expected_set] : expected) {
       auto it = actual_raw.find(adj_key);
       if (it == actual_raw.end()) {
         return false;
@@ -170,7 +170,7 @@ void GraphContext::syncCountsFromStoreLocked() {
         if (actual_set != expected_set) {
           return false;
         }
-      } catch (const std::exception&) {
+      } catch (const std::exception &) {
         return false;
       }
     }
@@ -299,11 +299,11 @@ std::string GraphStore::EscapeId(const std::string &id) {
     if (c == ':') {
       out += '\\';
       out += ':';
-    }  // ':' -> '\:'
+    } // ':' -> '\:'
     else if (c == '\\') {
       out += '\\';
       out += '\\';
-    }  // '\' -> '\\'
+    } // '\' -> '\\'
     else {
       out += c;
     }
@@ -488,7 +488,9 @@ void GraphStore::UpsertNode(const Node &node) {
 }
 
 /** 添加节点：序列化后写入 n:{node_id} */
-void GraphStore::AddNode(const Node &node) { UpsertNode(node); }
+void GraphStore::AddNode(const Node &node) {
+  UpsertNode(node);
+}
 
 /** 查询节点：读取 n:{node_id} 后反序列化；不存在返回 nullopt */
 std::optional<Node> GraphStore::GetNode(const std::string &node_id) const {
@@ -504,7 +506,9 @@ std::optional<Node> GraphStore::GetNode(const std::string &node_id) const {
  * 只覆盖 n: Key，不碰 adj:out/adj:in（邻接表）和 vec:（embedding）。
  * 这样更新属性不会破坏图的拓扑结构。
  */
-void GraphStore::UpdateNode(const Node &node) { UpsertNode(node); }
+void GraphStore::UpdateNode(const Node &node) {
+  UpsertNode(node);
+}
 
 /**
  * 删除节点（级联删除）
@@ -1015,9 +1019,7 @@ std::vector<std::pair<std::string, float>> GraphStore::SearchSimilarNodesExact(
 }
 
 std::vector<Node> GraphStore::ExpandAndRankCandidates(
-    const std::vector<std::string> &entry_ids,
-    int hop_depth,
-    bool use_parallel) const {
+    const std::vector<std::string> &entry_ids, int hop_depth, bool use_parallel) const {
   std::unordered_set<std::string> entry_id_set(entry_ids.begin(), entry_ids.end());
   std::unordered_map<std::string, int> expansion_depths;
 
@@ -1106,8 +1108,7 @@ std::vector<Node> GraphStore::GraphRAGQuery(const std::vector<float> &query_embe
   }
 
   // 单向量并行阈值：有线程池 且 入口节点 > 1 且 hop_depth >= 2
-  const bool use_parallel =
-      thread_pool_ && (entry_ids.size() > 1) && (hop_depth >= 2);
+  const bool use_parallel = thread_pool_ && (entry_ids.size() > 1) && (hop_depth >= 2);
   return ExpandAndRankCandidates(entry_ids, hop_depth, use_parallel);
 }
 

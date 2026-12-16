@@ -6,8 +6,8 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cerrno>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -197,11 +197,7 @@ public:
     snapshot_file_ops_ = std::move(ops);
   }
 
-  enum class RecoveryErrorKind {
-    kNone,
-    kAdmissionRejected,
-    kRuntimeError
-  };
+  enum class RecoveryErrorKind { kNone, kAdmissionRejected, kRuntimeError };
 
   /// 返回最近一次 recover_from_disk() 失败的诊断信息（例如分片超容详情）。
   std::string last_recovery_error() const {
@@ -692,8 +688,8 @@ bool SimpleCheckpointManager<K, V>::writev_all_posix(int fd,
       ++idx;
       continue;
     }
-    ssize_t written = ::writev(fd, remaining.data() + idx,
-                               static_cast<int>(remaining.size() - idx));
+    ssize_t written =
+        ::writev(fd, remaining.data() + idx, static_cast<int>(remaining.size() - idx));
     if (written < 0) {
       if (errno == EINTR) {
         continue;
@@ -709,8 +705,7 @@ bool SimpleCheckpointManager<K, V>::writev_all_posix(int fd,
         advance -= remaining[idx].iov_len;
         ++idx;
       } else {
-        remaining[idx].iov_base =
-            static_cast<char *>(remaining[idx].iov_base) + advance;
+        remaining[idx].iov_base = static_cast<char *>(remaining[idx].iov_base) + advance;
         remaining[idx].iov_len -= advance;
         advance = 0;
       }
@@ -824,9 +819,8 @@ bool SimpleCheckpointManager<K, V>::write_snapshot_file(
     }
 
     // 1. fsync 确保数据落盘后再 close / rename
-    const int fsync_rc = snapshot_file_ops_.fsync_file
-                           ? snapshot_file_ops_.fsync_file(fd)
-                           : ::fsync(fd);
+    const int fsync_rc =
+        snapshot_file_ops_.fsync_file ? snapshot_file_ops_.fsync_file(fd) : ::fsync(fd);
     if (fsync_rc != 0) {
       LOG_ERROR << "[Snapshot] fsync failed, aborting atomic rename";
       cleanup_tmp();
@@ -858,8 +852,7 @@ bool SimpleCheckpointManager<K, V>::write_snapshot_file(
 
     // 4. 同步父目录，确保目录项持久化；此时 rename 已生效，不能假定旧文件名仍在，
     //    失败时只返回 false 并保留 WAL。
-    const std::string parent_dir =
-        std::filesystem::path(filepath).parent_path().string();
+    const std::string parent_dir = std::filesystem::path(filepath).parent_path().string();
     const bool dir_synced = snapshot_file_ops_.fsync_dir
                               ? snapshot_file_ops_.fsync_dir(parent_dir)
                               : fsync_directory_posix(parent_dir);

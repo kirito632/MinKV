@@ -266,32 +266,56 @@ void run_cap2_eviction_and_double_recovery(const std::string &dir,
 
 void case_cap2_string_and_int_eviction() {
   run_cap2_eviction_and_double_recovery<std::string, std::string>(
-      fresh_dir("cap2_str_put"), "A", "va", "B", "vb", "C", "vc", "D", "vd", false,
+      fresh_dir("cap2_str_put"),
+      "A",
+      "va",
+      "B",
+      "vb",
+      "C",
+      "vc",
+      "D",
+      "vd",
+      false,
       "string-put");
   run_cap2_eviction_and_double_recovery<std::string, std::string>(
-      fresh_dir("cap2_str_uip"), "A", "va", "B", "vb", "C", "vc", "D", "vd", true,
+      fresh_dir("cap2_str_uip"),
+      "A",
+      "va",
+      "B",
+      "vb",
+      "C",
+      "vc",
+      "D",
+      "vd",
+      true,
       "string-update_in_place");
   run_cap2_eviction_and_double_recovery<int, int>(
       fresh_dir("cap2_int_put"), 1, 100, 2, 200, 3, 300, 4, 400, false, "int-put");
-  run_cap2_eviction_and_double_recovery<int, int>(
-      fresh_dir("cap2_int_uip"), 1, 100, 2, 200, 3, 300, 4, 400, true,
-      "int-update_in_place");
+  run_cap2_eviction_and_double_recovery<int, int>(fresh_dir("cap2_int_uip"),
+                                                  1,
+                                                  100,
+                                                  2,
+                                                  200,
+                                                  3,
+                                                  300,
+                                                  4,
+                                                  400,
+                                                  true,
+                                                  "int-update_in_place");
 }
 
 // Crash prefix boundaries for [PUT A, PUT B] + 0/1/2 of [DELETE B, PUT C].
 void case_eviction_crash_prefixes() {
-  auto make_entry = [](LogEntry::OpType op,
-                       const std::string &k,
-                       const std::string &v,
-                       uint64_t lsn) {
-    LogEntry e;
-    e.op = op;
-    e.key = k;
-    e.value = v;
-    e.timestamp_ms = 1700000000000LL + static_cast<int64_t>(lsn);
-    e.lsn = lsn;
-    return minkv::db::WriteAheadLog::serialize_entry(e);
-  };
+  auto make_entry =
+      [](LogEntry::OpType op, const std::string &k, const std::string &v, uint64_t lsn) {
+        LogEntry e;
+        e.op = op;
+        e.key = k;
+        e.value = v;
+        e.timestamp_ms = 1700000000000LL + static_cast<int64_t>(lsn);
+        e.lsn = lsn;
+        return minkv::db::WriteAheadLog::serialize_entry(e);
+      };
 
   const std::string base =
       make_entry(LogEntry::PUT, "A", "va", 1) + make_entry(LogEntry::PUT, "B", "vb", 2);
@@ -399,8 +423,8 @@ void case_write_prepare_rollback_and_expired_reuse() {
   CHECK(cache.get("B").value() == "vb");
 
   // Now succeed: A reuses its slot, B is NOT evicted!
-  auto reborn =
-      cache.update_in_place("A", [](const std::optional<std::string> &cur) -> std::string {
+  auto reborn = cache.update_in_place(
+      "A", [](const std::optional<std::string> &cur) -> std::string {
         CHECK(!cur.has_value());
         return "reborn";
       });

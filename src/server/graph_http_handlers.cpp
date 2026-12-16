@@ -144,7 +144,8 @@ void handle_graph_add_edge_request(graph::GraphStore &graph_store,
     if (!body.contains("src_id") || !body["src_id"].is_string() ||
         !body.contains("dst_id") || !body["dst_id"].is_string() ||
         !body.contains("label") || !body["label"].is_string()) {
-      send_json_error(res, 400, "missing or invalid required fields: src_id, dst_id, label");
+      send_json_error(
+          res, 400, "missing or invalid required fields: src_id, dst_id, label");
       return;
     }
 
@@ -236,9 +237,8 @@ void handle_graph_rag_query_request(graph::GraphStore &graph_store,
         body.contains("query_embeddings") && !body["query_embeddings"].is_null();
 
     if (has_single && has_batch) {
-      send_json_error(res,
-                      400,
-                      "provide either query_embedding or query_embeddings, not both");
+      send_json_error(
+          res, 400, "provide either query_embedding or query_embeddings, not both");
       return;
     }
     if (!has_single && !has_batch) {

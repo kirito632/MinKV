@@ -50,9 +50,7 @@ std::atomic<bool> AsyncLogger::fileLoggingEnabled_ {false};
 std::atomic<bool> AsyncLogger::customSinkEnabled_ {false};
 
 AsyncLogger::AsyncLogger(const std::string &basename, size_t rollSize)
-    : basename_(basename),
-      rollSize_(rollSize),
-      running_(false) {
+    : basename_(basename), rollSize_(rollSize), running_(false) {
   // Deliberately defer FixedBuffer allocation until start() or append()
   // so disabled/stopped loggers consume 0 buffer bytes.
 }
@@ -179,9 +177,8 @@ void AsyncLogger::flush() {
   }
   const uint64_t target = ++flushRequestSeq_;
   cond_.notify_one();
-  flushDoneCond_.wait(lock, [this, target]() {
-    return !workerActive_ || flushCompletedSeq_ >= target;
-  });
+  flushDoneCond_.wait(
+      lock, [this, target]() { return !workerActive_ || flushCompletedSeq_ >= target; });
 }
 
 void AsyncLogger::sync() {
@@ -204,12 +201,11 @@ size_t AsyncLogger::allocatedBufferBytes() const {
 }
 
 void AsyncLogger::threadFunc() {
-  auto update_backend_bytes = [&](const BufferPtr &b1,
-                                  const BufferPtr &b2,
-                                  const BufferVector &to_write) {
-    size_t count = to_write.size() + (b1 ? 1 : 0) + (b2 ? 1 : 0);
-    backendBufferBytes_.store(count * sizeof(Buffer), std::memory_order_release);
-  };
+  auto update_backend_bytes =
+      [&](const BufferPtr &b1, const BufferPtr &b2, const BufferVector &to_write) {
+        size_t count = to_write.size() + (b1 ? 1 : 0) + (b2 ? 1 : 0);
+        backendBufferBytes_.store(count * sizeof(Buffer), std::memory_order_release);
+      };
 
   std::string filename = basename_ + ".log";
   std::unique_ptr<AppendFile> output;

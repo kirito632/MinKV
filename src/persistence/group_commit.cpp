@@ -16,7 +16,8 @@
 namespace minkv {
 namespace base {
 
-GroupCommitManager::GroupCommitManager(const std::string& filename, size_t batchSize,
+GroupCommitManager::GroupCommitManager(const std::string& filename,
+                                       size_t batchSize,
                                        std::chrono::milliseconds syncInterval)
     : batchSize_(batchSize),
       syncInterval_(syncInterval),
@@ -132,7 +133,8 @@ bool GroupCommitManager::commitAsync(std::string data, CommitCallback callback) 
         hasBatchDeadline_ = true;
       }
 
-      if (was_empty || (prev_batch_size < batchSize_ && currentBatchSize_ >= batchSize_) ||
+      if (was_empty ||
+          (prev_batch_size < batchSize_ && currentBatchSize_ >= batchSize_) ||
           syncInterval_ <= std::chrono::milliseconds(0)) {
         cond_.notify_one();
       }
@@ -151,8 +153,7 @@ bool GroupCommitManager::commitAsync(std::string data, CommitCallback callback) 
 bool GroupCommitManager::commitSync(const std::string& data) {
   std::unique_lock<std::mutex> lock(mutex_);
   if (isOnWriterThreadLocked()) {
-    throw std::logic_error(
-        "GroupCommitManager: cannot call commitSync on writer thread");
+    throw std::logic_error("GroupCommitManager: cannot call commitSync on writer thread");
   }
   if (!accepting_ || failed_) {
     return false;
@@ -215,12 +216,13 @@ void GroupCommitManager::waitUntilDurable(QueueSequence sequence) {
     throw std::runtime_error("GroupCommitManager failed: " + lastError_);
   }
   if (durableSeq_ < sequence) {
-    throw std::runtime_error(
-        "GroupCommitManager stopped before sequence became durable");
+    throw std::runtime_error("GroupCommitManager stopped before sequence became durable");
   }
 }
 
-void GroupCommitManager::flush() { waitUntilDurable(captureSequence()); }
+void GroupCommitManager::flush() {
+  waitUntilDurable(captureSequence());
+}
 
 std::future<void> GroupCommitManager::enqueueRotation(const std::string& next_path) {
   if (next_path.empty()) {
@@ -229,13 +231,11 @@ std::future<void> GroupCommitManager::enqueueRotation(const std::string& next_pa
 
   std::lock_guard<std::mutex> lock(mutex_);
   if (isOnWriterThreadLocked()) {
-    throw std::logic_error(
-        "GroupCommitManager: cannot enqueueRotation on writer thread");
+    throw std::logic_error("GroupCommitManager: cannot enqueueRotation on writer thread");
   }
   if (!accepting_ || failed_) {
-    throw std::runtime_error(
-        "GroupCommitManager cannot enqueue rotation: " +
-        (lastError_.empty() ? "not accepting writes" : lastError_));
+    throw std::runtime_error("GroupCommitManager cannot enqueue rotation: " +
+                             (lastError_.empty() ? "not accepting writes" : lastError_));
   }
 
   auto promise = std::make_shared<std::promise<void>>();
@@ -369,7 +369,8 @@ void GroupCommitManager::invokeCallbackSafely(const CommitCallback& callback,
 }
 
 bool GroupCommitManager::writeBatch(const std::vector<CommitRequest>& batch,
-                                    size_t batchBytes, std::string& error_out) {
+                                    size_t batchBytes,
+                                    std::string& error_out) {
   TestHooks hooks;
   {
     std::lock_guard<std::mutex> lock(testHooksMutex_);
@@ -452,8 +453,7 @@ void GroupCommitManager::syncThreadFunc() {
 
       while (!readyToFlushLocked()) {
         if (hasBatchDeadline_) {
-          cond_.wait_until(lock, batchDeadline_,
-                           [this] { return readyToFlushLocked(); });
+          cond_.wait_until(lock, batchDeadline_, [this] { return readyToFlushLocked(); });
         } else {
           cond_.wait(lock, [this] { return readyToFlushLocked(); });
         }
@@ -623,5 +623,5 @@ GroupCommitManager::Stats GroupCommitManager::getStats() const {
   return stats;
 }
 
-}  // namespace base
-}  // namespace minkv
+} // namespace base
+} // namespace minkv

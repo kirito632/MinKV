@@ -58,8 +58,8 @@ void test_basic_group_commit() {
   assert(stats.totalCommits == 13);
   assert(stats.totalBatches > 0);
   assert(stats.totalBytes > 0);
-  assert(stats.avgBatchSize ==
-         static_cast<double>(stats.totalCommits) / static_cast<double>(stats.totalBatches));
+  assert(stats.avgBatchSize == static_cast<double>(stats.totalCommits) /
+                                   static_cast<double>(stats.totalBatches));
   std::cout << "统计信息:" << std::endl;
   std::cout << "  总提交数: " << stats.totalCommits << std::endl;
   std::cout << "  总批次数: " << stats.totalBatches << std::endl;
@@ -148,7 +148,7 @@ void test_concurrent_group_commit() {
     });
   }
 
-  for (auto &t : threads) {
+  for (auto& t : threads) {
     t.join();
   }
 
@@ -364,8 +364,8 @@ void test_callbacks_reentrancy_exception_self_wait_and_stop_race() {
   std::cout << "=== 回调重入/异常隔离/自等待拒绝/停止竞争测试 ===" << std::endl;
 
   minkv_test::ScopedTempDir tmp("group_commit_callbacks");
-  GroupCommitManager manager(tmp.child("callbacks.log"), 4096,
-                             std::chrono::milliseconds(50));
+  GroupCommitManager manager(
+      tmp.child("callbacks.log"), 4096, std::chrono::milliseconds(50));
   manager.start();
 
   // 1) 回调异步重入 + 锁外回调
@@ -377,9 +377,8 @@ void test_callbacks_reentrancy_exception_self_wait_and_stop_race() {
       assert(ok);
       outer_calls.fetch_add(1);
       // 如果回调持有 mutex_，这里会死锁
-      bool accepted = manager.commitAsync("nested\n", [&](bool ok2) {
-        nested_done.set_value(ok2);
-      });
+      bool accepted =
+          manager.commitAsync("nested\n", [&](bool ok2) { nested_done.set_value(ok2); });
       assert(accepted);
     }));
     manager.flush();
@@ -391,11 +390,11 @@ void test_callbacks_reentrancy_exception_self_wait_and_stop_race() {
   // 2) 回调抛错隔离，不中断同批后续回调和后台线程
   {
     std::atomic<int> sibling_ok {0};
-    assert(manager.commitAsync("thrower\n", [](bool) {
-      throw std::runtime_error("user callback boom");
-    }));
+    assert(manager.commitAsync(
+        "thrower\n", [](bool) { throw std::runtime_error("user callback boom"); }));
     assert(manager.commitAsync("sibling\n", [&sibling_ok](bool ok) {
-      if (ok) sibling_ok.fetch_add(1);
+      if (ok)
+        sibling_ok.fetch_add(1);
     }));
     manager.flush();
     assert(sibling_ok.load() == 1);
@@ -440,9 +439,12 @@ void test_callbacks_reentrancy_exception_self_wait_and_stop_race() {
     std::vector<std::atomic<int>> completions(kProducers * kPerProducer);
     std::vector<std::atomic<int>> results(kProducers * kPerProducer);
     std::vector<std::atomic<bool>> accepted_flags(kProducers * kPerProducer);
-    for (auto& c : completions) c.store(0);
-    for (auto& r : results) r.store(-1);
-    for (auto& a : accepted_flags) a.store(false);
+    for (auto& c : completions)
+      c.store(0);
+    for (auto& r : results)
+      r.store(-1);
+    for (auto& a : accepted_flags)
+      a.store(false);
 
     std::atomic<int> started {0};
     std::vector<std::thread> producers;
@@ -451,11 +453,11 @@ void test_callbacks_reentrancy_exception_self_wait_and_stop_race() {
         started.fetch_add(1);
         for (int i = 0; i < kPerProducer; ++i) {
           const int idx = t * kPerProducer + i;
-          bool acc = manager.commitAsync(
-              "race-" + std::to_string(idx) + "\n", [&, idx](bool ok) {
-                completions[idx].fetch_add(1);
-                results[idx].store(ok ? 1 : 0);
-              });
+          bool acc = manager.commitAsync("race-" + std::to_string(idx) + "\n",
+                                         [&, idx](bool ok) {
+                                           completions[idx].fetch_add(1);
+                                           results[idx].store(ok ? 1 : 0);
+                                         });
           accepted_flags[idx].store(acc);
         }
       });
@@ -486,8 +488,8 @@ void test_io_failure_injection() {
 
   auto run_case = [](bool fail_append) {
     minkv_test::ScopedTempDir tmp(fail_append ? "gcm_fail_append" : "gcm_fail_sync");
-    GroupCommitManager manager(tmp.child("fail.log"), 4096,
-                               std::chrono::milliseconds(500));
+    GroupCommitManager manager(
+        tmp.child("fail.log"), 4096, std::chrono::milliseconds(500));
     GroupCommitManager::TestHooks hooks;
     if (fail_append) {
       hooks.append_fn = [](AppendFile&, const char*, size_t) {
@@ -505,7 +507,8 @@ void test_io_failure_injection() {
     std::atomic<int> cb_success {0};
     assert(manager.commitAsync("async-entry\n", [&](bool ok) {
       cb_calls.fetch_add(1);
-      if (ok) cb_success.fetch_add(1);
+      if (ok)
+        cb_success.fetch_add(1);
     }));
     const auto seq = manager.captureSequence();
 

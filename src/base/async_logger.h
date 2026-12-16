@@ -48,9 +48,13 @@ public:
   }
 
   const char *data() const { return data_; }
+
   size_t length() const { return static_cast<size_t>(cur_ - data_); }
+
   size_t avail() const { return static_cast<size_t>(end() - cur_); }
+
   void reset() { cur_ = data_; }
+
   bool empty() const { return cur_ == data_; }
 
 private:
@@ -77,8 +81,7 @@ public:
    * @param basename 日志文件基础名称（实际文件为 `<basename>.log`）
    * @param rollSize 日志文件滚动大小，默认 500MB
    */
-  explicit AsyncLogger(const std::string &basename,
-                       size_t rollSize = 500 * 1024 * 1024);
+  explicit AsyncLogger(const std::string &basename, size_t rollSize = 500 * 1024 * 1024);
 
   /**
    * @brief 析构函数，确保排空所有未落盘日志并停止后台线程
@@ -242,24 +245,23 @@ private:
   std::string buffer_;
 };
 
-#define LOG_DEBUG                                               \
+#define LOG_DEBUG                                                        \
   if (minkv::base::AsyncLogger::shouldLog(minkv::base::LogLevel::DEBUG)) \
   minkv::base::LogStream(minkv::base::LogLevel::DEBUG, __FILE__, __LINE__)
 
-#define LOG_INFO                                               \
+#define LOG_INFO                                                        \
   if (minkv::base::AsyncLogger::shouldLog(minkv::base::LogLevel::INFO)) \
   minkv::base::LogStream(minkv::base::LogLevel::INFO, __FILE__, __LINE__)
 
-#define LOG_WARN                                               \
+#define LOG_WARN                                                        \
   if (minkv::base::AsyncLogger::shouldLog(minkv::base::LogLevel::WARN)) \
   minkv::base::LogStream(minkv::base::LogLevel::WARN, __FILE__, __LINE__)
 
-#define LOG_ERROR                                               \
+#define LOG_ERROR                                                        \
   if (minkv::base::AsyncLogger::shouldLog(minkv::base::LogLevel::ERROR)) \
   minkv::base::LogStream(minkv::base::LogLevel::ERROR, __FILE__, __LINE__)
 
-#define LOG_FATAL \
-  minkv::base::LogStream(minkv::base::LogLevel::FATAL, __FILE__, __LINE__)
+#define LOG_FATAL minkv::base::LogStream(minkv::base::LogLevel::FATAL, __FILE__, __LINE__)
 
 } // namespace base
 } // namespace minkv

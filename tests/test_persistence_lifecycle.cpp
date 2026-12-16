@@ -266,7 +266,9 @@ void case_snapshot_failure_and_close_interleaving() {
 
   // 1. 快照 fsync 失败必须由调用方观察到 std::runtime_error
   minkv::db::SimpleCheckpointManager<std::string, std::string>::SnapshotFileOps fail_ops;
-  fail_ops.fsync_file = [](int) { return -1; };
+  fail_ops.fsync_file = [](int) {
+    return -1;
+  };
   kv->setSnapshotFileOpsForTest(fail_ops);
   expect_throw<std::runtime_error>([&]() { kv->createSnapshot(); });
 
@@ -418,14 +420,16 @@ void case_v1_reject_recovery_after_mutation() {
 
       // Unflushed
       CHECK(!mgr.recover_from_disk());
-      CHECK(mgr.last_recovery_error_kind() == Manager::RecoveryErrorKind::kAdmissionRejected);
+      CHECK(mgr.last_recovery_error_kind() ==
+            Manager::RecoveryErrorKind::kAdmissionRejected);
       CHECK(cache.current_lsn() == lsn_after_a);
       CHECK(cache.get("A").value() == "va");
 
       // Flushed via checkpoint_now (also covers snapshotted state)
       CHECK(mgr.checkpoint_now());
       CHECK(!mgr.recover_from_disk());
-      CHECK(mgr.last_recovery_error_kind() == Manager::RecoveryErrorKind::kAdmissionRejected);
+      CHECK(mgr.last_recovery_error_kind() ==
+            Manager::RecoveryErrorKind::kAdmissionRejected);
       CHECK(cache.current_lsn() == lsn_after_a);
 
       cache.put("B", "vb");
@@ -472,11 +476,11 @@ void case_v1_reject_recovery_after_mutation() {
     Manager::CheckpointConfig cfg;
     cfg.data_dir = dir_upd;
     Manager mgr(&cache, cfg);
-    cache.update_in_place("u", [](const std::optional<std::string> &) {
-      return std::string("vu");
-    });
+    cache.update_in_place(
+        "u", [](const std::optional<std::string> &) { return std::string("vu"); });
     CHECK(!mgr.recover_from_disk());
-    CHECK(mgr.last_recovery_error_kind() == Manager::RecoveryErrorKind::kAdmissionRejected);
+    CHECK(mgr.last_recovery_error_kind() ==
+          Manager::RecoveryErrorKind::kAdmissionRejected);
     cache.disable_persistence();
   }
   {
@@ -557,7 +561,8 @@ void case_v1_noop_idempotency_and_enqueue_fail() {
     cache.put("k2", "v2");
     cache.enable_persistence(dir, 10);
     CHECK(!mgr.recover_from_disk());
-    CHECK(mgr.last_recovery_error_kind() == Manager::RecoveryErrorKind::kAdmissionRejected);
+    CHECK(mgr.last_recovery_error_kind() ==
+          Manager::RecoveryErrorKind::kAdmissionRejected);
     cache.disable_persistence();
   }
 
@@ -568,7 +573,8 @@ void case_v1_concurrent_isolation_windows() {
   using Cache = minkv::db::ShardedCache<std::string, std::string>;
   using Manager = minkv::db::SimpleCheckpointManager<std::string, std::string>;
 
-  // Window 1: Recovery paused at replay_wall_now (persistence_mutex_ NOT held, recovering_=true).
+  // Window 1: Recovery paused at replay_wall_now (persistence_mutex_ NOT held,
+  // recovering_=true).
   {
     const std::string dir = fresh_dir("v1_window_no_pmux");
     const std::string other_dir = fresh_dir("v1_window_other");
@@ -661,9 +667,8 @@ void case_v1_concurrent_isolation_windows() {
     });
 
     std::atomic<bool> rec_ok {false};
-    std::thread rec_thread([&]() {
-      rec_ok.store(mgr.recover_from_disk(), std::memory_order_release);
-    });
+    std::thread rec_thread(
+        [&]() { rec_ok.store(mgr.recover_from_disk(), std::memory_order_release); });
     entered_fsync.get_future().wait();
 
     std::atomic<bool> ckpt_done {false};

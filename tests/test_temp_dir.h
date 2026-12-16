@@ -1,17 +1,18 @@
 #pragma once
 
+#include <unistd.h>
+
 #include <cstdlib>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <system_error>
-#include <unistd.h>
 #include <vector>
 
 namespace minkv_test {
 
 class ScopedTempDir {
- public:
+public:
   explicit ScopedTempDir(const std::string& prefix = "test") {
     std::error_code ec;
     auto base = std::filesystem::temp_directory_path(ec);
@@ -60,8 +61,8 @@ class ScopedTempDir {
     return (std::filesystem::path(path_) / name).string();
   }
 
- private:
+private:
   std::string path_;
 };
 
-}  // namespace minkv_test
+} // namespace minkv_test

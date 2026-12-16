@@ -305,7 +305,9 @@ bool test_stats_with_exceptions() {
 bool test_fast_wakeup_and_thread_join() {
   std::cout << "\n=== Test: Fast Wakeup & Thread Join ===" << std::endl;
 
-  auto noop = [](size_t, size_t) -> size_t { return 0; };
+  auto noop = [](size_t, size_t) -> size_t {
+    return 0;
+  };
 
   // 1. 长 check_interval (5000ms) 下析构应立即唤醒并 join，而非等待完整间隔
   {
@@ -348,7 +350,9 @@ bool test_fast_wakeup_and_thread_join() {
             ran.store(true, std::memory_order_release);
             return 0;
           },
-          4, 20ms, 10);
+          4,
+          20ms,
+          10);
       std::this_thread::sleep_for(80ms);
       TEST_ASSERT(ran.load(std::memory_order_acquire), "Worker should auto-start");
     }

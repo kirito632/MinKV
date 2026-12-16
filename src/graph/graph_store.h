@@ -44,12 +44,12 @@ using GraphKVStore = minkv::db::ShardedCache<std::string, std::string>;
  * 避免在注册表锁内访问 KV；上下文释放后再次创建会从存储重新校验计数。
  */
 class GraphContext {
- public:
-  static std::shared_ptr<GraphContext> forStore(
-      const std::shared_ptr<GraphKVStore>& kv);
+public:
+  static std::shared_ptr<GraphContext> forStore(const std::shared_ptr<GraphKVStore> &kv);
 
   std::shared_ptr<GraphKVStore> kv() const { return kv_; }
-  std::shared_mutex& mutex() const { return mutex_; }
+
+  std::shared_mutex &mutex() const { return mutex_; }
 
   size_t nodeCount() const;
   size_t edgeCount() const;
@@ -60,7 +60,7 @@ class GraphContext {
   void setQuotas(size_t max_nodes, size_t max_edges);
   void syncCountsFromStoreLocked();
 
- private:
+private:
   friend class GraphStore;
   explicit GraphContext(std::shared_ptr<GraphKVStore> kv);
   void ensureInitialized();
@@ -68,11 +68,11 @@ class GraphContext {
   std::shared_ptr<GraphKVStore> kv_;
   mutable std::shared_mutex mutex_;
   std::once_flag init_once_;
-  size_t node_count_{0};
-  size_t edge_count_{0};
-  size_t max_nodes_{0};
-  size_t max_edges_{0};
-  bool needs_repair_{false};
+  size_t node_count_ {0};
+  size_t edge_count_ {0};
+  size_t max_nodes_ {0};
+  size_t max_edges_ {0};
+  bool needs_repair_ {false};
 };
 
 /**
@@ -297,7 +297,7 @@ public:
 private:
   friend class GraphContext;
   std::shared_ptr<GraphContext> context_;
-  std::shared_ptr<GraphKVStore> kv_;  // 底层 KV 存储（与 context_->kv() 相同）
+  std::shared_ptr<GraphKVStore> kv_; // 底层 KV 存储（与 context_->kv() 相同）
 
   // 并发 BFS 线程池
   // n_threads <= 1 时为 nullptr，退化为串行
@@ -347,7 +347,8 @@ private:
       const std::vector<float> &query_embedding, int top_k) const;
 
   /**
-   * @brief Exact scan over "vec:" keys (per-shard candidate extraction, lock-free scoring).
+   * @brief Exact scan over "vec:" keys (per-shard candidate extraction, lock-free
+   * scoring).
    *
    * SearchSimilarNodes uses it whenever the graph-owned cosine index is unavailable.
    */

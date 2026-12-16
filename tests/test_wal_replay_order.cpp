@@ -144,6 +144,7 @@ void case_truncated_tail_repair_and_continue() {
     const char *name;
     std::string tail;
   };
+
   const TailVariant variants[] = {
       {"single_byte", std::string(1, '\x7f')},
       {"partial_len", rec_b.substr(0, 2)},
@@ -216,7 +217,8 @@ void case_eviction_delete_complete_put_truncated() {
 
   {
     std::ofstream out(wal_path, std::ios::binary | std::ios::trunc);
-    const std::string bytes = rec_a + rec_b + rec_del_b + rec_c.substr(0, rec_c.size() / 2);
+    const std::string bytes =
+        rec_a + rec_b + rec_del_b + rec_c.substr(0, rec_c.size() / 2);
     out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     CHECK(out.good());
   }
@@ -422,7 +424,8 @@ void case_tail_repair_fsync_failure_blocks_append() {
     CHECK(scanner.list_wal_files().empty());
     CHECK(!std::filesystem::exists(missing_dir));
 
-    // 直接使用 ShardedCache::enable_persistence 启用不存在的多级目录（不构造 CheckpointManager）
+    // 直接使用 ShardedCache::enable_persistence 启用不存在的多级目录（不构造
+    // CheckpointManager）
     Cache direct_cache(16, 1);
     direct_cache.enable_persistence(missing_dir, 10);
     direct_cache.put("direct_k", "direct_v");

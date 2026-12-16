@@ -182,7 +182,8 @@ public:
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     if (!cache_->is_persistence_enabled() || !checkpoint_mgr_) {
       throw std::logic_error(
-          "[MinKV] recoverFromDisk: persistence is not enabled, call enablePersistence first");
+          "[MinKV] recoverFromDisk: persistence is not enabled, call enablePersistence "
+          "first");
     }
     if (!checkpoint_mgr_->recover_from_disk()) {
       const std::string err = checkpoint_mgr_->last_recovery_error();
@@ -201,11 +202,13 @@ public:
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     if (!cache_->is_persistence_enabled() || !checkpoint_mgr_) {
       throw std::logic_error(
-          "[MinKV] createSnapshot: persistence is not enabled, call enablePersistence first");
+          "[MinKV] createSnapshot: persistence is not enabled, call enablePersistence "
+          "first");
     }
     if (cache_->recovery_required()) {
       throw std::logic_error(
-          "[MinKV] createSnapshot: unrecovered history on disk; call recoverFromDisk first");
+          "[MinKV] createSnapshot: unrecovered history on disk; call recoverFromDisk "
+          "first");
     }
     if (!checkpoint_mgr_->checkpoint_now()) {
       throw std::runtime_error("[MinKV] createSnapshot failed");

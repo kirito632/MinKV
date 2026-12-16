@@ -213,7 +213,8 @@ void case_t11_two_barrier_pause_export_and_new_file_sync() {
     cache.remove("a2");
     cache.put("b2", "after_cut_2");
 
-    // 等待新文件同步钩子命中：说明旧文件已完成同步并轮转到 wal_2.log，新记录已写入 wal_2.log
+    // 等待新文件同步钩子命中：说明旧文件已完成同步并轮转到 wal_2.log，新记录已写入
+    // wal_2.log
     {
       std::unique_lock<std::mutex> lk(mu);
       cv.wait(lk, [&]() { return new_sync_entered; });
@@ -239,7 +240,8 @@ void case_t11_two_barrier_pause_export_and_new_file_sync() {
     cv.notify_all();
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
 
-    CHECK(cp_future.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout);
+    CHECK(cp_future.wait_for(std::chrono::milliseconds(0)) ==
+          std::future_status::timeout);
     CHECK(count_snapshots(dir) == 0);
     CHECK(std::filesystem::exists(dir + "/wal_1.log"));
 
@@ -370,7 +372,8 @@ void case_t11_rotation_failure_modes() {
       cache.put("stable_b", "2");
       expected = cache.export_all_data();
 
-      // 先确保已有数据落盘（如果是 kOldSync 失败则不提前 flush，或即使已 flush 也要验证失败行为）
+      // 先确保已有数据落盘（如果是 kOldSync 失败则不提前 flush，或即使已 flush
+      // 也要验证失败行为）
       if (kind != FailKind::kOldSync) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
       }

@@ -31,11 +31,11 @@
 #include <thread>
 #include <vector>
 
+#include "../test_temp_dir.h"
 #include "core/sharded_cache.h"
 #include "graph/graph_serializer.h"
 #include "graph/graph_store.h"
 #include "persistence/checkpoint_manager.h"
-#include "../test_temp_dir.h"
 
 using namespace minkv::graph;
 using GraphKVStore = minkv::db::ShardedCache<std::string, std::string>;
@@ -313,7 +313,7 @@ bool test_graph_context_sharing_isolation_and_recreation() {
   {
     auto ctx1 = GraphContext::forStore(kv1);
     GraphStore gs1(ctx1);
-    GraphStore gs2(kv1);  // 旧构造方式委托 GraphContext::forStore
+    GraphStore gs2(kv1); // 旧构造方式委托 GraphContext::forStore
     GraphStore gs3(kv2);
 
     CHECK(gs1.context().get() == ctx1.get(), "Context ctor keeps passed context");
@@ -328,21 +328,20 @@ bool test_graph_context_sharing_isolation_and_recreation() {
       std::promise<bool> kv2_done;
       auto kv2_fut = kv2_done.get_future();
       std::thread t([&]() {
-        gs3.AddNode(Node{"other_node", "{}"});
+        gs3.AddNode(Node {"other_node", "{}"});
         auto got = gs3.GetNode("other_node");
         kv2_done.set_value(got.has_value() && got->node_id == "other_node");
       });
-      CHECK(kv2_fut.wait_for(std::chrono::milliseconds(500)) ==
-                std::future_status::ready,
+      CHECK(kv2_fut.wait_for(std::chrono::milliseconds(500)) == std::future_status::ready,
             "Different KV store must not block on kv1 graph lock");
       CHECK(kv2_fut.get(), "kv2 write/read succeeded while kv1 locked");
       t.join();
     }
 
-    gs1.AddNode(Node{"n1", "{}"});
-    gs2.AddNode(Node{"n2", "{}"});
-    gs1.AddEdge(Edge{"n1", "n2", "L1", 1.0f, ""});
-    gs2.AddEdge(Edge{"n1", "n2", "L2", 1.0f, ""});
+    gs1.AddNode(Node {"n1", "{}"});
+    gs2.AddNode(Node {"n2", "{}"});
+    gs1.AddEdge(Edge {"n1", "n2", "L1", 1.0f, ""});
+    gs2.AddEdge(Edge {"n1", "n2", "L2", 1.0f, ""});
     CHECK(ctx1->nodeCount() == 2, "Shared context tracks nodeCount == 2");
     CHECK(ctx1->edgeCount() == 2, "Shared context tracks edgeCount == 2");
   }
@@ -361,15 +360,15 @@ bool test_edge_overwrite_missing_delete_self_loop_colon_and_delete_node() {
   GraphStore gs(kv);
   auto ctx = gs.context();
 
-  gs.AddNode(Node{"a:1", R"({"name":"a"})"});
-  gs.AddNode(Node{"b:2", R"({"name":"b"})"});
-  gs.AddNode(Node{"c:3", R"({"name":"c"})"});
+  gs.AddNode(Node {"a:1", R"({"name":"a"})"});
+  gs.AddNode(Node {"b:2", R"({"name":"b"})"});
+  gs.AddNode(Node {"c:3", R"({"name":"c"})"});
   gs.SetNodeEmbedding("a:1", {1.0f, 0.0f});
   gs.SetNodeEmbedding("b:2", {0.0f, 1.0f});
 
   // 1) 覆盖同一标签：只改属性，不递增计数
-  gs.AddEdge(Edge{"a:1", "b:2", "L:1", 1.0f, R"({"v":1})"});
-  gs.AddEdge(Edge{"a:1", "b:2", "L:1", 2.5f, R"({"v":2})"});
+  gs.AddEdge(Edge {"a:1", "b:2", "L:1", 1.0f, R"({"v":1})"});
+  gs.AddEdge(Edge {"a:1", "b:2", "L:1", 2.5f, R"({"v":2})"});
   auto got_e = gs.GetEdge("a:1", "b:2", "L:1");
   CHECK(got_e.has_value() && std::fabs(got_e->weight - 2.5f) < 1e-6f &&
             got_e->properties_json == R"({"v":2})",
@@ -385,16 +384,16 @@ bool test_edge_overwrite_missing_delete_self_loop_colon_and_delete_node() {
   CHECK(ctx->edgeCount() == 1, "Delete missing label keeps edgeCount == 1");
   CHECK(kv->get("ec:a\\:1:b\\:2").value_or("") == "1",
         "Delete missing label keeps ec == 1");
-  CHECK(gs.GetOutNeighbors("a:1") == std::vector<std::string>{"b:2"},
+  CHECK(gs.GetOutNeighbors("a:1") == std::vector<std::string> {"b:2"},
         "Delete missing label keeps adj:out");
-  CHECK(gs.GetInNeighbors("b:2") == std::vector<std::string>{"a:1"},
+  CHECK(gs.GetInNeighbors("b:2") == std::vector<std::string> {"a:1"},
         "Delete missing label keeps adj:in");
 
   // 3) 多标签 + 自环 + 入边
-  gs.AddEdge(Edge{"a:1", "b:2", "L:2", 1.0f, ""});
-  gs.AddEdge(Edge{"a:1", "a:1", "SELF:1", 1.0f, ""});
-  gs.AddEdge(Edge{"a:1", "a:1", "SELF:2", 1.0f, ""});
-  gs.AddEdge(Edge{"c:3", "a:1", "IN:1", 1.0f, ""});
+  gs.AddEdge(Edge {"a:1", "b:2", "L:2", 1.0f, ""});
+  gs.AddEdge(Edge {"a:1", "a:1", "SELF:1", 1.0f, ""});
+  gs.AddEdge(Edge {"a:1", "a:1", "SELF:2", 1.0f, ""});
+  gs.AddEdge(Edge {"c:3", "a:1", "IN:1", 1.0f, ""});
   CHECK(ctx->edgeCount() == 5, "Multi-label + self-loop + incoming edgeCount == 5");
   CHECK(kv->get("ec:a\\:1:b\\:2").value_or("") == "2", "Multi-label ec == 2");
   CHECK(kv->get("ec:a\\:1:a\\:1").value_or("") == "2", "Self-loop multi-label ec == 2");
@@ -430,13 +429,13 @@ bool test_edge_overwrite_missing_delete_self_loop_colon_and_delete_node() {
   CHECK(ctx->edgeCount() == 0, "edgeCount == 0 after DeleteNode");
 
   // 5) 删除节点后继续写边并验证 RebuildAdjacencyList
-  gs.AddEdge(Edge{"b:2", "c:3", "BC:1", 1.0f, ""});
+  gs.AddEdge(Edge {"b:2", "c:3", "BC:1", 1.0f, ""});
   kv->remove("adj:out:b\\:2");
   kv->put("ec:b\\:2:c\\:3", "99");
   gs.RebuildAdjacencyList();
-  CHECK(gs.GetOutNeighbors("b:2") == std::vector<std::string>{"c:3"},
+  CHECK(gs.GetOutNeighbors("b:2") == std::vector<std::string> {"c:3"},
         "Rebuild restores adj:out");
-  CHECK(gs.GetInNeighbors("c:3") == std::vector<std::string>{"b:2"},
+  CHECK(gs.GetInNeighbors("c:3") == std::vector<std::string> {"b:2"},
         "Rebuild restores adj:in");
   CHECK(kv->get("ec:b\\:2:c\\:3").value_or("") == "1", "Rebuild restores ec == 1");
   CHECK(ctx->nodeCount() == 2 && ctx->edgeCount() == 1,
@@ -451,17 +450,17 @@ bool test_concurrent_interleaved_delete_last_and_add_label() {
   GraphStore gs1(kv);
   GraphStore gs2(GraphContext::forStore(kv));
 
-  gs1.AddNode(Node{"u:1", "{}"});
-  gs1.AddNode(Node{"v:2", "{}"});
-  gs1.AddNode(Node{"w:3", "{}"});
-  gs1.AddEdge(Edge{"u:1", "v:2", "L1", 1.0f, ""});
-  gs1.AddEdge(Edge{"v:2", "w:3", "VW", 1.0f, ""});
+  gs1.AddNode(Node {"u:1", "{}"});
+  gs1.AddNode(Node {"v:2", "{}"});
+  gs1.AddNode(Node {"w:3", "{}"});
+  gs1.AddEdge(Edge {"u:1", "v:2", "L1", 1.0f, ""});
+  gs1.AddEdge(Edge {"v:2", "w:3", "VW", 1.0f, ""});
 
   std::atomic<bool> stop_reader {false};
   std::thread t1([&]() {
     for (int i = 0; i < 300; ++i) {
       gs1.DeleteEdge("u:1", "v:2", "L1");
-      gs1.AddEdge(Edge{"u:1", "v:2", "L1", 1.0f, ""});
+      gs1.AddEdge(Edge {"u:1", "v:2", "L1", 1.0f, ""});
       if (i % 3 == 0) {
         gs1.DeleteEdge("u:1", "v:2", "L1");
       }
@@ -469,10 +468,10 @@ bool test_concurrent_interleaved_delete_last_and_add_label() {
   });
   std::thread t2([&]() {
     for (int i = 0; i < 300; ++i) {
-      gs2.AddEdge(Edge{"u:1", "v:2", "L2", 1.0f, ""});
+      gs2.AddEdge(Edge {"u:1", "v:2", "L2", 1.0f, ""});
       gs2.DeleteEdge("u:1", "v:2", "L2");
       if (i % 2 == 0) {
-        gs2.AddEdge(Edge{"u:1", "v:2", "L2", 1.0f, ""});
+        gs2.AddEdge(Edge {"u:1", "v:2", "L2", 1.0f, ""});
       }
     }
   });
@@ -543,15 +542,15 @@ bool test_graphrag_worker_pause_does_not_hold_graph_lock() {
   auto kv = make_kv();
   GraphStore gs(kv, 4);
 
-  gs.AddNode(Node{"e1", R"({"role":"entry"})"});
-  gs.AddNode(Node{"e2", R"({"role":"entry"})"});
-  gs.AddNode(Node{"h1", R"({"role":"hop1"})"});
-  gs.AddNode(Node{"h2", R"({"role":"hop2"})"});
+  gs.AddNode(Node {"e1", R"({"role":"entry"})"});
+  gs.AddNode(Node {"e2", R"({"role":"entry"})"});
+  gs.AddNode(Node {"h1", R"({"role":"hop1"})"});
+  gs.AddNode(Node {"h2", R"({"role":"hop2"})"});
   gs.SetNodeEmbedding("e1", {1.0f, 0.0f, 0.0f});
   gs.SetNodeEmbedding("e2", {0.9f, 0.1f, 0.0f});
-  gs.AddEdge(Edge{"e1", "h1", "LINK", 1.0f, ""});
-  gs.AddEdge(Edge{"h1", "h2", "LINK", 1.0f, ""});
-  gs.AddEdge(Edge{"e2", "h1", "LINK", 1.0f, ""});
+  gs.AddEdge(Edge {"e1", "h1", "LINK", 1.0f, ""});
+  gs.AddEdge(Edge {"h1", "h2", "LINK", 1.0f, ""});
+  gs.AddEdge(Edge {"e2", "h1", "LINK", 1.0f, ""});
 
   // 1) 单向量 GraphRAGQuery 并发 BFS 路径暂停 worker，写线程可立即进入
   {
@@ -569,18 +568,19 @@ bool test_graphrag_worker_pause_does_not_hold_graph_lock() {
     });
 
     std::vector<Node> rag_result;
-    std::thread querier(
-        [&]() { rag_result = gs.GraphRAGQuery(std::vector<float>{1.0f, 0.0f, 0.0f}, 2, 2); });
+    std::thread querier([&]() {
+      rag_result = gs.GraphRAGQuery(std::vector<float> {1.0f, 0.0f, 0.0f}, 2, 2);
+    });
 
-    CHECK(worker_entered_fut.wait_for(std::chrono::seconds(2)) ==
-              std::future_status::ready,
-          "Single-vector GraphRAG worker started");
+    CHECK(
+        worker_entered_fut.wait_for(std::chrono::seconds(2)) == std::future_status::ready,
+        "Single-vector GraphRAG worker started");
 
     std::promise<void> writer_done;
     auto writer_done_fut = writer_done.get_future();
     std::thread writer([&]() {
-      gs.AddNode(Node{"writer_single", "{}"});
-      gs.AddEdge(Edge{"e1", "writer_single", "CONCURRENT", 1.0f, ""});
+      gs.AddNode(Node {"writer_single", "{}"});
+      gs.AddEdge(Edge {"e1", "writer_single", "CONCURRENT", 1.0f, ""});
       writer_done.set_value();
     });
 
@@ -615,14 +615,14 @@ bool test_graphrag_worker_pause_does_not_hold_graph_lock() {
     std::vector<Node> batch_result;
     std::thread querier([&]() { batch_result = gs.GraphRAGQuery(queries, 2, 2); });
 
-    CHECK(worker_entered_fut.wait_for(std::chrono::seconds(2)) ==
-              std::future_status::ready,
-          "Batch GraphRAG worker started");
+    CHECK(
+        worker_entered_fut.wait_for(std::chrono::seconds(2)) == std::future_status::ready,
+        "Batch GraphRAG worker started");
 
     std::promise<void> writer_done;
     auto writer_done_fut = writer_done.get_future();
     std::thread writer([&]() {
-      gs.AddNode(Node{"writer_batch", "{}"});
+      gs.AddNode(Node {"writer_batch", "{}"});
       writer_done.set_value();
     });
 
@@ -642,9 +642,9 @@ bool test_graphrag_worker_pause_does_not_hold_graph_lock() {
   {
     GraphStore serial0(kv, 0);
     GraphStore serial1(kv, 1);
-    auto r0 = serial0.GraphRAGQuery(std::vector<float>{1.0f, 0.0f, 0.0f}, 2, 2);
+    auto r0 = serial0.GraphRAGQuery(std::vector<float> {1.0f, 0.0f, 0.0f}, 2, 2);
     auto r1 = serial1.GraphRAGQuery(
-        std::vector<std::vector<float>>{{1.0f, 0.0f, 0.0f}, {0.9f, 0.1f, 0.0f}}, 2, 2);
+        std::vector<std::vector<float>> {{1.0f, 0.0f, 0.0f}, {0.9f, 0.1f, 0.0f}}, 2, 2);
     CHECK(r0.size() >= 4 && r1.size() >= 4,
           "Serial fallback GraphRAG queries return expected nodes");
   }
@@ -775,7 +775,8 @@ bool test_t10_reliable_no_eviction_and_recovery() {
     assert(lru_kv->size() == 2);
   }
 
-  // 2. 可靠图模式（kNoEviction）：集中写入同一小分片（容量 2，单分片），超过普通容量仍全部保留并可恢复
+  // 2. 可靠图模式（kNoEviction）：集中写入同一小分片（容量
+  // 2，单分片），超过普通容量仍全部保留并可恢复
   minkv_test::ScopedTempDir temp("graph_t10_reliable");
   const std::string dir = temp.child("data");
   constexpr int kNodes = 15;
@@ -787,10 +788,11 @@ bool test_t10_reliable_no_eviction_and_recovery() {
 
     GraphStore gs(kv, 1);
     for (int i = 0; i < kNodes; ++i) {
-      gs.AddNode(Node{"n" + std::to_string(i), "{}"});
+      gs.AddNode(Node {"n" + std::to_string(i), "{}"});
     }
     for (int i = 0; i + 1 < kNodes; ++i) {
-      gs.AddEdge(Edge{"n" + std::to_string(i), "n" + std::to_string(i + 1), "next", 1.0});
+      gs.AddEdge(
+          Edge {"n" + std::to_string(i), "n" + std::to_string(i + 1), "next", 1.0});
     }
 
     assert(gs.context()->nodeCount() == kNodes);
@@ -834,14 +836,14 @@ bool test_t10_quotas_net_delta_and_no_partial_write() {
   GraphStore gs(kv, 1);
   gs.context()->setQuotas(/*max_nodes=*/2, /*max_edges=*/2);
 
-  gs.AddNode(Node{"a", R"({"role":"Person"})"});
-  gs.AddNode(Node{"b", R"({"role":"Person"})"});
+  gs.AddNode(Node {"a", R"({"role":"Person"})"});
+  gs.AddNode(Node {"b", R"({"role":"Person"})"});
   assert(gs.context()->nodeCount() == 2);
 
   // 超限拒绝，且在首次 KV 写入前拒绝（不产生部分写入）
   bool node_rejected = false;
   try {
-    gs.AddNode(Node{"c", R"({"role":"Person"})"});
+    gs.AddNode(Node {"c", R"({"role":"Person"})"});
   } catch (const std::runtime_error &) {
     node_rejected = true;
   }
@@ -851,25 +853,25 @@ bool test_t10_quotas_net_delta_and_no_partial_write() {
   assert(!gs.context()->needsRepair());
 
   // 满额时覆盖已有节点允许（净增量为 0）
-  gs.AddNode(Node{"a", R"({"role":"UpdatedPerson"})"});
-  gs.UpdateNode(Node{"b", R"({"role":"UpdatedPerson"})"});
+  gs.AddNode(Node {"a", R"({"role":"UpdatedPerson"})"});
+  gs.UpdateNode(Node {"b", R"({"role":"UpdatedPerson"})"});
   assert(gs.context()->nodeCount() == 2);
   assert(gs.GetNode("a")->properties_json == R"({"role":"UpdatedPerson"})");
 
   // 删除后重加允许
   gs.DeleteNode("b");
   assert(gs.context()->nodeCount() == 1);
-  gs.AddNode(Node{"c", R"({"role":"Person"})"});
+  gs.AddNode(Node {"c", R"({"role":"Person"})"});
   assert(gs.context()->nodeCount() == 2);
 
   // 边配额测试
-  gs.AddEdge(Edge{"a", "c", "l1", 1.0});
-  gs.AddEdge(Edge{"a", "c", "l2", 2.0});
+  gs.AddEdge(Edge {"a", "c", "l1", 1.0});
+  gs.AddEdge(Edge {"a", "c", "l2", 2.0});
   assert(gs.context()->edgeCount() == 2);
 
   bool edge_rejected = false;
   try {
-    gs.AddEdge(Edge{"c", "a", "l3", 3.0});
+    gs.AddEdge(Edge {"c", "a", "l3", 3.0});
   } catch (const std::runtime_error &) {
     edge_rejected = true;
   }
@@ -882,14 +884,14 @@ bool test_t10_quotas_net_delta_and_no_partial_write() {
   assert(!gs.context()->needsRepair());
 
   // 满额时覆盖已有标签允许（净增量为 0）
-  gs.AddEdge(Edge{"a", "c", "l1", 9.5});
+  gs.AddEdge(Edge {"a", "c", "l1", 9.5});
   assert(gs.context()->edgeCount() == 2);
   assert(std::abs(gs.GetEdge("a", "c", "l1")->weight - 9.5) < 1e-6);
 
   // 删除后重加允许
   gs.DeleteEdge("a", "c", "l2");
   assert(gs.context()->edgeCount() == 1);
-  gs.AddEdge(Edge{"c", "a", "l3", 3.0});
+  gs.AddEdge(Edge {"c", "a", "l3", 3.0});
   assert(gs.context()->edgeCount() == 2);
   assert(gs.VerifyDerivedState());
   return true;
@@ -911,17 +913,17 @@ bool test_t10_mid_op_failures_block_traversal_and_restart_rebuild() {
       kv->enable_persistence(dir, 10);
       GraphStore gs(kv, 1);
 
-      gs.AddNode(Node{"a", "{}"});
-      gs.AddNode(Node{"b", "{}"});
-      gs.AddNode(Node{"c", "{}"});
+      gs.AddNode(Node {"a", "{}"});
+      gs.AddNode(Node {"b", "{}"});
+      gs.AddNode(Node {"c", "{}"});
       gs.SetNodeEmbedding("a", {1.0f, 0.0f});
-      gs.AddEdge(Edge{"a", "b", "base", 1.0});
+      gs.AddEdge(Edge {"a", "b", "base", 1.0});
 
       // 注入中间阶段失败
       gs.setAddEdgeFailStageForTest(stages[idx]);
       bool failed = false;
       try {
-        gs.AddEdge(Edge{"b", "c", "injected", 1.0});
+        gs.AddEdge(Edge {"b", "c", "injected", 1.0});
       } catch (const std::runtime_error &) {
         failed = true;
       }
@@ -943,7 +945,7 @@ bool test_t10_mid_op_failures_block_traversal_and_restart_rebuild() {
       expect_blocked([&]() { (void)gs.KHopNeighbors("a", 2); });
       expect_blocked([&]() { (void)gs.FindPath("a", "c"); });
       expect_blocked(
-          [&]() { (void)gs.GraphRAGQuery(std::vector<float>{1.0f, 0.0f}, 1, 1); });
+          [&]() { (void)gs.GraphRAGQuery(std::vector<float> {1.0f, 0.0f}, 1, 1); });
 
       kv->disable_persistence();
     }
@@ -977,14 +979,14 @@ bool test_t10_mid_op_failures_block_traversal_and_restart_rebuild() {
       assert(gs2.context()->nodeCount() == 3);
       assert(gs2.context()->edgeCount() == 2);
       auto path = gs2.FindPath("a", "c");
-      assert((path == std::vector<std::string>{"a", "b", "c"}));
+      assert((path == std::vector<std::string> {"a", "b", "c"}));
 
       // 第二次重建仍保持完全一致
       gs2.RebuildAdjacencyList();
       assert(!gs2.context()->needsRepair());
       assert(gs2.VerifyDerivedState());
       assert(gs2.context()->edgeCount() == 2);
-      assert((gs2.FindPath("a", "c") == std::vector<std::string>{"a", "b", "c"}));
+      assert((gs2.FindPath("a", "c") == std::vector<std::string> {"a", "b", "c"}));
     }
   }
   return true;

@@ -206,6 +206,7 @@ void case_io_error_file_is_kept() {
 
   struct ChmodGuard {
     std::string path;
+
     ~ChmodGuard() { ::chmod(path.c_str(), 0644); }
   } guard {older};
 

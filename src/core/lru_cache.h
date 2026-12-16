@@ -61,7 +61,7 @@ struct CacheStats {
   uint64_t last_hit_time_ms = 0;    // 最后命中时间（毫秒时间戳）
   uint64_t last_miss_time_ms = 0;   // 最后未命中时间（毫秒时间戳）
 
-  size_t peak_size = 0;  // 历史峰值大小
+  size_t peak_size = 0; // 历史峰值大小
 
   // 总查询次数
   uint64_t total_gets() const { return hits + misses; }
@@ -114,13 +114,12 @@ template <typename T, bool Atomic>
 class LruCounter {
 public:
   constexpr LruCounter() noexcept = default;
+
   constexpr explicit LruCounter(T initial) noexcept : value_(initial) {}
 
-  LruCounter(const LruCounter &other) noexcept
-      : value_(other.load()) {}
+  LruCounter(const LruCounter &other) noexcept : value_(other.load()) {}
 
-  LruCounter(LruCounter &&other) noexcept
-      : value_(other.load()) {}
+  LruCounter(LruCounter &&other) noexcept : value_(other.load()) {}
 
   LruCounter &operator=(const LruCounter &other) noexcept {
     if (this != &other) {
@@ -159,6 +158,7 @@ template <typename T>
 class LruCounter<T, false> {
 public:
   constexpr LruCounter() noexcept = default;
+
   constexpr explicit LruCounter(T initial) noexcept : value_(initial) {}
 
   T load() const noexcept { return value_; }
@@ -389,10 +389,7 @@ private:
         : key(k), value(v), expiry(exp), last_promote_ms(0) {}
 
     Node(K &&k, V &&v, ttl::ExpiryInfo exp)
-        : key(std::move(k)),
-          value(std::move(v)),
-          expiry(exp),
-          last_promote_ms(0) {}
+        : key(std::move(k)), value(std::move(v)), expiry(exp), last_promote_ms(0) {}
   };
 
   std::list<Node> cache_list_; // 真正存数据的地方
@@ -446,7 +443,6 @@ public:
       const std::vector<std::pair<K, std::pair<V, ttl::ExpiryInfo>>> &records);
 
 private:
-
   // 互斥锁（ThreadSafe=false 时为空结构体，零开销）
   struct NullMutex {
     void lock() {}
@@ -505,8 +501,7 @@ int64_t LruCache<K, V, ThreadSafe>::current_time_ms() {
 }
 
 template <typename K, typename V, bool ThreadSafe>
-bool LruCache<K, V, ThreadSafe>::is_expired(const Node &node,
-                                            ttl::SteadyTimePoint now) {
+bool LruCache<K, V, ThreadSafe>::is_expired(const Node &node, ttl::SteadyTimePoint now) {
   return node.expiry.is_expired(now);
 }
 
@@ -993,7 +988,8 @@ LruCache<K, V, ThreadSafe>::snapshot_records() const {
   std::lock_guard<MutexType> lock(mutex_);
   std::vector<std::pair<K, std::pair<V, int64_t>>> out;
   out.reserve(map_.size()); // one allocation instead of one map node per entry
-  const ttl::SteadyTimePoint now = ttl::steady_now(); // one clock read for the whole shard
+  const ttl::SteadyTimePoint now =
+      ttl::steady_now(); // one clock read for the whole shard
   for (const auto &node : cache_list_) {
     if (is_expired(node, now)) {
       continue;
@@ -1065,8 +1061,8 @@ LruCache<K, V, ThreadSafe>::prepare_write(const K &key,
   if (eviction_policy_ == EvictionPolicy::kLru && map_.size() >= capacity_ &&
       !cache_list_.empty()) {
     prepared.evict_tail = true;
-    prepared.eviction_victim =
-        probe.eviction_victim.has_value() ? probe.eviction_victim : cache_list_.back().key;
+    prepared.eviction_victim = probe.eviction_victim.has_value() ? probe.eviction_victim
+                                                                 : cache_list_.back().key;
   }
   return prepared;
 }

@@ -1,12 +1,11 @@
 #include <cassert>
 #include <iostream>
 #include <memory>
+#include <nlohmann/json.hpp>
 #include <set>
 #include <string>
 #include <thread>
 #include <vector>
-
-#include <nlohmann/json.hpp>
 
 #include "core/minkv.h"
 #include "graph/graph_store.h"
@@ -88,30 +87,28 @@ void test_graph_parity_via_dispatch_and_loopback() {
     standalone_cli.set_connection_timeout(2);
     standalone_cli.set_read_timeout(2);
 
-    auto invoke_full = [&](const std::string &path,
-                           const std::string &body,
-                           httplib::Response &res) {
-      httplib::Request req = make_post_req(path, body);
-      if (path == "/graph/add_node") {
-        full_server.dispatch_graph_add_node_for_test(req, res);
-      } else if (path == "/graph/add_edge") {
-        full_server.dispatch_graph_add_edge_for_test(req, res);
-      } else if (path == "/graph/rag_query") {
-        full_server.dispatch_graph_rag_query_for_test(req, res);
-      } else {
-        assert(false && "unexpected path");
-      }
-    };
+    auto invoke_full =
+        [&](const std::string &path, const std::string &body, httplib::Response &res) {
+          httplib::Request req = make_post_req(path, body);
+          if (path == "/graph/add_node") {
+            full_server.dispatch_graph_add_node_for_test(req, res);
+          } else if (path == "/graph/add_edge") {
+            full_server.dispatch_graph_add_edge_for_test(req, res);
+          } else if (path == "/graph/rag_query") {
+            full_server.dispatch_graph_rag_query_for_test(req, res);
+          } else {
+            assert(false && "unexpected path");
+          }
+        };
 
-    auto invoke_standalone = [&](const std::string &path,
-                                 const std::string &body,
-                                 httplib::Response &res) {
-      auto r = standalone_cli.Post(path.c_str(), body, "application/json");
-      assert(r && "loopback POST to graph_http_server failed");
-      res.status = r->status;
-      res.body = r->body;
-      res.set_header("Content-Type", r->get_header_value("Content-Type"));
-    };
+    auto invoke_standalone =
+        [&](const std::string &path, const std::string &body, httplib::Response &res) {
+          auto r = standalone_cli.Post(path.c_str(), body, "application/json");
+          assert(r && "loopback POST to graph_http_server failed");
+          res.status = r->status;
+          res.body = r->body;
+          res.set_header("Content-Type", r->get_header_value("Content-Type"));
+        };
 
     // ---- Health check parity & documented service difference ----
     {
@@ -233,8 +230,10 @@ void test_graph_parity_via_dispatch_and_loopback() {
         {"/graph/add_edge", "{not-json"},
         {"/graph/add_edge", R"({"src_id":"alice","dst_id":"bob"})"},
         {"/graph/add_edge", R"({"src_id":"","dst_id":"bob","label":"L"})"},
-        {"/graph/add_edge", R"({"src_id":"alice","dst_id":"bob","label":"L","weight":"fast"})"},
-        {"/graph/add_edge", R"({"src_id":"alice","dst_id":"bob","label":"L","properties_json":42})"},
+        {"/graph/add_edge",
+         R"({"src_id":"alice","dst_id":"bob","label":"L","weight":"fast"})"},
+        {"/graph/add_edge",
+         R"({"src_id":"alice","dst_id":"bob","label":"L","properties_json":42})"},
         {"/graph/rag_query", "{not-json"},
         {"/graph/rag_query", R"({})"},
         {"/graph/rag_query", R"({"query_embedding":[]})"},
@@ -262,7 +261,8 @@ void test_graph_parity_via_dispatch_and_loopback() {
 
     // ---- HttpServer /vector/put metadata handling & /vector/get schema ----
     {
-      // Object metadata accepted for compatibility, explicitly reports metadata_persisted=false
+      // Object metadata accepted for compatibility, explicitly reports
+      // metadata_persisted=false
       httplib::Request req_obj = make_post_req(
           "/vector/put",
           R"({"key":"v_obj","embedding":[0.5,0.25],"metadata":{"title":"doc1"}})");
@@ -286,8 +286,7 @@ void test_graph_parity_via_dispatch_and_loopback() {
 
       // Invalid metadata type rejected with 400
       httplib::Request req_bad_meta = make_post_req(
-          "/vector/put",
-          R"({"key":"v_bad","embedding":[0.5,0.25],"metadata":[1,2,3]})");
+          "/vector/put", R"({"key":"v_bad","embedding":[0.5,0.25],"metadata":[1,2,3]})");
       httplib::Response res_bad_meta;
       full_server.dispatch_vector_put_for_test(req_bad_meta, res_bad_meta);
       assert(res_bad_meta.status == 400);
@@ -314,7 +313,8 @@ void test_graph_parity_via_dispatch_and_loopback() {
     throw;
   }
 
-  std::cout << "  PASS: HTTP protocol parity (single, batch, metadata, invalid, health)\n";
+  std::cout
+      << "  PASS: HTTP protocol parity (single, batch, metadata, invalid, health)\n";
 }
 
 } // namespace

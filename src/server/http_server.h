@@ -155,10 +155,12 @@ public:
                                         httplib::Response &res) {
     handle_graph_add_node(req, res);
   }
+
   void dispatch_graph_add_edge_for_test(const httplib::Request &req,
                                         httplib::Response &res) {
     handle_graph_add_edge(req, res);
   }
+
   void dispatch_graph_rag_query_for_test(const httplib::Request &req,
                                          httplib::Response &res) {
     handle_graph_rag_query(req, res);
@@ -237,8 +239,9 @@ private:
    * {
    *   "key":       "doc:001",          // 必填，向量唯一标识
    *   "embedding": [0.1, 0.2, ...],    // 必填，有限浮点数组
-   *   "metadata":  "..." | {...},      // 可选兼容字段（字符串/对象/null）；原始向量存储不持久化 metadata
-   *   "ttl_ms":    0                   // 可选，向量过期时间（0 表示永不过期）
+   *   "metadata":  "..." | {...},      //
+   * 可选兼容字段（字符串/对象/null）；原始向量存储不持久化 metadata "ttl_ms":    0 //
+   * 可选，向量过期时间（0 表示永不过期）
    * }
    *
    * 响应：{"success": true, "message": "...", "key": "doc:001", "dimension": 1536}

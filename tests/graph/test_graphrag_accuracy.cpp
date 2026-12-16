@@ -307,7 +307,8 @@ int main() {
   std::cout << "        Starship/GPT4/AWS 等节点没有 embedding，\n";
   std::cout << "        纯向量检索召回率 = 0%，GraphRAG 通过关系链找到它们\n";
 
-  // Prove GraphStore takes the graph-owned cosine-HNSW path and still expands unembedded nodes.
+  // Prove GraphStore takes the graph-owned cosine-HNSW path and still expands unembedded
+  // nodes.
   GraphKVStore::AnnConfig ann_config;
   ann_config.dim = 16;
   ann_config.ef_search = 64;

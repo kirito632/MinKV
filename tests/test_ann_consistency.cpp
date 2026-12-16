@@ -536,14 +536,15 @@ int main() {
       std::vector<float> v(kDim, 1.0f + 0.1f * static_cast<float>(i));
       const std::string k = "emb:" + std::to_string(i);
       cache.vectorPut(k, v);
-      ref_scores.emplace_back(k, VectorOps::L2DistanceSquare(target.data(), v.data(), kDim));
+      ref_scores.emplace_back(k,
+                              VectorOps::L2DistanceSquare(target.data(), v.data(), kDim));
     }
     for (int i = 0; i < 10; ++i) {
       cache.vectorPut("emb:d12:" + std::to_string(i), std::vector<float>(12, 0.5f));
     }
-    std::sort(ref_scores.begin(),
-              ref_scores.end(),
-              [](const auto &a, const auto &b) { return a.second < b.second; });
+    std::sort(ref_scores.begin(), ref_scores.end(), [](const auto &a, const auto &b) {
+      return a.second < b.second;
+    });
 
     // Per-shard exact search with prefix matches reference scan and excludes "plain:*".
     const auto exact_keys = cache.vectorSearchExact(target, 5, "emb:");
@@ -589,7 +590,8 @@ int main() {
     {
       Cache cache(128, 4);
       cache.enable_persistence(data_dir, 10);
-      minkv::db::SimpleCheckpointManager<std::string, std::string>::CheckpointConfig cp_cfg;
+      minkv::db::SimpleCheckpointManager<std::string, std::string>::CheckpointConfig
+          cp_cfg;
       cp_cfg.data_dir = data_dir;
       minkv::db::SimpleCheckpointManager<std::string, std::string> cp(&cache, cp_cfg);
 
@@ -614,7 +616,8 @@ int main() {
       CHECK(recovered.enable_ann_index(cfg));
 
       recovered.enable_persistence(data_dir, 10);
-      minkv::db::SimpleCheckpointManager<std::string, std::string>::CheckpointConfig cp_cfg;
+      minkv::db::SimpleCheckpointManager<std::string, std::string>::CheckpointConfig
+          cp_cfg;
       cp_cfg.data_dir = data_dir;
       minkv::db::SimpleCheckpointManager<std::string, std::string> cp(&recovered, cp_cfg);
       CHECK(cp.recover_from_disk());
@@ -711,7 +714,11 @@ int main() {
       const auto &p1 = stats1[0];
       const auto &n1 = stats1[1];
       std::printf("%-22s after first vectorPut: primary=(%zu,%zu) named=(%zu,%zu)\n",
-                  "t02-single-notify", p1.live, p1.tombstones, n1.live, n1.tombstones);
+                  "t02-single-notify",
+                  p1.live,
+                  p1.tombstones,
+                  n1.live,
+                  n1.tombstones);
       CHECK(p1.live == 1 && p1.tombstones == 0);
       CHECK(n1.live == 1 && n1.tombstones == 0);
 
@@ -743,9 +750,8 @@ int main() {
       const std::string raw1 = VectorOps::Serialize({1.0f, 2.0f});
       const std::string raw2 = VectorOps::Serialize({3.0f, 4.0f});
       cache.put("emb:p", raw1);
-      cache.update_in_place("emb:u", [&](const std::optional<std::string> &) {
-        return raw2;
-      });
+      cache.update_in_place("emb:u",
+                            [&](const std::optional<std::string> &) { return raw2; });
       cache.put("other:p", raw1);
 
       const auto stats = cache.ann_stats();
@@ -769,7 +775,8 @@ int main() {
     cfg.dim = kDim;
     CHECK(cache.enable_ann_index(cfg));
 
-    // Populate background vectors far from both endpoints so candidate recall is observable.
+    // Populate background vectors far from both endpoints so candidate recall is
+    // observable.
     for (int i = 0; i < 64; ++i) {
       cache.vectorPut("bg:" + std::to_string(i),
                       {50.0f + static_cast<float>(i), 50.0f, 50.0f, 50.0f});
@@ -813,9 +820,13 @@ int main() {
     CHECK(cache.remove("hot:key"));
     assert_no_ghost(cache, v_old, 5);
     assert_no_ghost(cache, v_new, 5);
-    std::printf("%-22s concurrent overwrite recall=%zu/%d (stale-publish misses=%zu; "
-                "not guaranteed by dedup)\n",
-                "t02-overwrite-obs", recall_hits, kRounds, recall_misses);
+    std::printf(
+        "%-22s concurrent overwrite recall=%zu/%d (stale-publish misses=%zu; "
+        "not guaranteed by dedup)\n",
+        "t02-overwrite-obs",
+        recall_hits,
+        kRounds,
+        recall_misses);
   }
 
   std::printf("=== all consistency tests passed ===\n");
